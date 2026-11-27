@@ -339,6 +339,70 @@ class EplbConfig:
 
 
 @config
+class MoonEPConfig:
+    """Configuration Object for ``additional_config["moonep"]``.
+
+    Controls the MoonEP balanced-EP dispatch/combine backend. Requires the
+    ``moonep_ascend`` package (MoonEP-Ascend-Infer) plus an initialized HCCL
+    process group with cann-shmem symmetric heap support.
+
+    Notes:
+      - Each entry in ``buckets`` owns a real symmetric heap on every rank, so
+        the bucket list must stay short (<=4). The last entry is the max
+        bucket and must cover ``max_num_batched_tokens / ep_size``.
+      - Under acl graph, the bucket for a capture size is fixed at capture
+        time; ``buckets`` therefore also bounds the supported capture sizes.
+      - EPLB is mutually exclusive with MoonEP (both plan redundant experts).
+    """
+
+    enable: bool = False
+    # Redundant-expert prefetch slots per rank. Inference recommends 3~4;
+    # training requires E // ep_size. The planner needs enough slots to absorb
+    # the worst-case skew (there is no remote-read fallback on Ascend).
+    num_prefetch_slots: int = 4
+    # Ascending per-rank token capacities. Each owns one symmetric heap.
+    buckets: list[int] = dataclasses.field(default_factory=lambda: [128, 2048, 8192])
+    dispatch_aiv: int = 16
+    combine_aiv: int = 48
+    enable_prefetch_overlap: bool = True
+    # Inference weight layout (number of MoE layers in the model): give every
+    # MoE layer its own home rows in an out-of-heap VMM window (``home_layers``),
+    # drop the fp32 grad heap, and land each layer's shard into that slice once
+    # at load time — the forward then only switches the layer base address. 0
+    # disables it and falls back to the training layout (one shared in-heap
+    # home, per-layer re-upload).
+    num_layers: int = 0
+    # Release the original ``w13_weight``/``w2_weight`` parameters once their
+    # shard has been landed in the per-layer home window. Halves the resident
+    # expert-weight footprint at the cost of losing the plain parameters (only
+    # safe because MoonEP's forward reads the home views). Set False only when
+    # something outside MoonEP (e.g. online weight updates) still needs them.
+    release_source_weights: bool = True
+    # Capture MoonEP into acl graph. The status-epoch handshake is device-side
+    # (MoonEP-Ascend-Infer keeps the round in the status slot), so a captured
+    # graph replays the correct round. Set False only to debug eagerly.
+    graph: bool = True
+
+    @model_validator(mode="after")
+    def _validate_config(self):
+        if not self.enable:
+            return self
+        if self.num_prefetch_slots <= 0:
+            raise ValueError(f"moonep.num_prefetch_slots must be positive, got {self.num_prefetch_slots}")
+        if not self.buckets:
+            raise ValueError("moonep.buckets must not be empty")
+        if any(b <= 0 for b in self.buckets):
+            raise ValueError(f"moonep.buckets must be positive, got {self.buckets}")
+        if self.buckets != sorted(self.buckets):
+            raise ValueError(f"moonep.buckets must be ascending, got {self.buckets}")
+        if len(self.buckets) > 4:
+            raise ValueError(f"moonep.buckets supports at most 4 entries, got {len(self.buckets)}")
+        if self.dispatch_aiv <= 0 or self.combine_aiv <= 0:
+            raise ValueError("moonep.dispatch_aiv/combine_aiv must be positive")
+        return self
+
+
+@config
 class RejectionSamplerConfig:
     """Configuration for Block Verify and Entropy Verify in Rejection Sampler.
 
@@ -628,6 +692,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    moonep: MoonEPConfig = dataclasses.field(default_factory=MoonEPConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
 
