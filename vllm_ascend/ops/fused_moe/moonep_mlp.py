@@ -45,6 +45,7 @@ def _grouped_gemm(
     w: torch.Tensor,
     group_list: torch.Tensor,
     ops,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``out[seg] = x[seg] @ w[seg]`` for every entry of ``group_list``.
 
@@ -59,8 +60,13 @@ def _grouped_gemm(
         w: ``[epn + B, K, N]`` weights (``[K, N]`` per expert row).
         group_list: ``[epn + B]`` int64 per-expert token counts (COUNT mode).
         ops: the ``moonep_ops`` module.
+        out: optional ``[NvS, N]`` preallocated destination. The single-list
+            ``npu_gmm_moep`` variant writes straight into it (ACLNN zero-copy),
+            which lets the inference path reuse one scratch block per shape.
     """
-    return ops.npu_gmm(x, w, None, group_list, 0, 1)
+    if out is None:
+        return ops.npu_gmm(x, w, None, group_list, 0, 1)
+    return ops.npu_gmm_moep([x], [w], None, group_list, 0, 1, out)
 
 
 def moonep_experts_forward(
@@ -103,9 +109,16 @@ def moonep_experts_forward(
         # produces gate and up halves. ``npu_gmm`` takes storage + strides and
         # accepts the non-contiguous [K, N] view (same trick the backward uses).
         Hp = state.runtime.Hp
+        NvS = hidden_nvsh.shape[0]
         w13 = state.weight_2proj_view(0).transpose(1, 2)  # [epn + B, H, 2Hp]
         w2 = state.weight_2proj_view(1).transpose(1, 2)  # [epn + B, Hp, H]
-        gu = _grouped_gemm(hidden_nvsh, w13, local_counts, ops)  # [NvS, 2Hp]
+        gu = _grouped_gemm(  # [NvS, 2Hp]
+            hidden_nvsh,
+            w13,
+            local_counts,
+            ops,
+            out=state.runtime.scratch((NvS, 2 * Hp), hidden_nvsh.dtype),
+        )
         gate = gu[:, :Hp]
         up = gu[:, Hp:]
         act = torch.nn.functional.silu(gate)
@@ -129,6 +142,14 @@ def moonep_experts_forward(
     # in where bf16 rounding lands.
     if not apply_router_weight_on_input:
         act.mul_(slot_route_weights.to(act.dtype).unsqueeze(-1))
-    out = _grouped_gemm(act, down_w, local_counts, ops)
+    out = _grouped_gemm(
+        act,
+        down_w,
+        local_counts,
+        ops,
+        out=state.runtime.scratch((act.shape[0], down_w.shape[-1]), act.dtype)
+        if state.runtime.inference_mode
+        else None,
+    )
     del act
     return out

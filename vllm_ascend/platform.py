@@ -32,7 +32,13 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, StairConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import (
+    KVPPConfig,
+    StairConfig,
+    get_ascend_config,
+    init_ascend_config,
+    resolve_moonep_buckets,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     HardwareCapability,
@@ -620,6 +626,12 @@ class NPUPlatform(Platform):
         ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _check_ascend_config(vllm_config, ascend_config)
+
+        # 5b.Resolve MoonEP runtime knobs and keep eager/graph consistent
+        # (moonep.buckets auto-derivation + moonep.graph=False -> no capture).
+        # Runs before the compilation helpers below so they see the final
+        # cudagraph mode.
+        _apply_moonep_config_policy(vllm_config, ascend_config)
 
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
@@ -1278,6 +1290,78 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
         if getattr(vllm_config.model_config, "is_hybrid", False):
             raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+
+
+def _apply_moonep_config_policy(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Resolve the MoonEP runtime knobs and keep the graph mode consistent.
+
+    Two jobs:
+
+    1. ``moonep.buckets=None`` -> derive the per-rank static capacity from the
+       batch budget (``ceil(max_num_batched_tokens / tp_size)``, the largest
+       per-rank token count a single step can reach after vLLM-ascend
+       splits the batch across the TP group). Explicit values must cover that
+       bound; a smaller heap only fails later inside ``pad_to_capacity``.
+    2. ``moonep.graph=False`` refuses to be captured (MoonEP's handshake state
+       must not be frozen into an acl graph), so instead of requiring
+       ``--enforce-eager`` on the command line we turn the cudagraph mode off
+       here — the same effect ``--enforce-eager`` has, but scoped to MoonEP.
+    """
+    from vllm.config import CompilationMode
+    from vllm.config.compilation import CUDAGraphMode
+
+    moonep = ascend_config.moonep
+    if not moonep.enable:
+        return
+
+    # ── 1. bucket resolution ──
+    tp_size = int(vllm_config.parallel_config.tensor_parallel_size)
+    max_num_batched_tokens = int(vllm_config.scheduler_config.max_num_batched_tokens)
+    per_rank_cap = -(-max_num_batched_tokens // max(1, tp_size))
+    auto = moonep.buckets is None
+    buckets = resolve_moonep_buckets(moonep.buckets, max_num_batched_tokens, tp_size)
+    if buckets[-1] < per_rank_cap:
+        raise ValueError(
+            f"moonep.buckets[-1]={buckets[-1]} is below the per-rank batch budget "
+            f"({per_rank_cap} = ceil(max_num_batched_tokens={max_num_batched_tokens} / "
+            f"tp_size={tp_size}); MoonEP's static heap would overflow on the first "
+            "full-size prefill chunk. Raise the bucket (or lower --max-num-batched-tokens), "
+            "or omit `buckets` to auto-derive it."
+        )
+    moonep.buckets = buckets
+    additional_config = vllm_config.additional_config
+    if isinstance(additional_config, dict) and isinstance(additional_config.get("moonep"), dict):
+        additional_config["moonep"]["buckets"] = buckets
+    if auto:
+        logger.info(
+            "MoonEP buckets auto-derived: capacity S=%d tokens/rank "
+            "(max_num_batched_tokens=%d, tp=%d).",
+            buckets[-1],
+            max_num_batched_tokens,
+            tp_size,
+        )
+    if len(buckets) > 1:
+        logger.warning(
+            "MoonEP currently owns a single symmetric heap and only honors the last "
+            "bucket entry; %s is used, the rest are ignored.",
+            buckets[-1],
+        )
+
+    # ── 2. graph policy ──
+    if not moonep.graph:
+        compilation_config = vllm_config.compilation_config
+        already_eager = (
+            vllm_config.model_config.enforce_eager
+            and compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        )
+        if not already_eager:
+            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            compilation_config.mode = CompilationMode.NONE
+            vllm_config.model_config.enforce_eager = True
+            logger.info(
+                "MoonEP graph capture is disabled (additional_config.moonep.graph=False); "
+                "forcing eager execution (cudagraph_mode=NONE) — --enforce-eager is not needed."
+            )
 
 
 def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

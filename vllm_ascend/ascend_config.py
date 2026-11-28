@@ -347,11 +347,19 @@ class MoonEPConfig:
     process group with cann-shmem symmetric heap support.
 
     Notes:
-      - Each entry in ``buckets`` owns a real symmetric heap on every rank, so
-        the bucket list must stay short (<=4). The last entry is the max
-        bucket and must cover ``max_num_batched_tokens / ep_size``.
-      - Under acl graph, the bucket for a capture size is fixed at capture
-        time; ``buckets`` therefore also bounds the supported capture sizes.
+      - ``buckets`` is a per-rank token capacity, and only the **last** entry
+        is honored today (the Buffer owns exactly one symmetric heap; a
+        multi-bucket pool is blocked by aclshmem's single-session rule). The
+        list form is kept for API compatibility, and extra entries are only
+        validated. ``None`` (the default) derives the bucket from the batch
+        budget: ``ceil(max_num_batched_tokens / tp_size)`` — vLLM-ascend
+        already splits a batch across the TP group before the MoE layer, so
+        that is the largest per-rank MoE token count a step can reach. An
+        explicit value must cover the same bound, otherwise the first over-
+        budget step raises ``MoonEP static capacity exceeded``.
+      - ``graph=False`` no longer needs ``--enforce-eager``: the platform
+        config turns cudagraph off automatically (MoonEP refuses to be
+        captured), so the server still boots.
       - EPLB is mutually exclusive with MoonEP (both plan redundant experts).
     """
 
@@ -360,8 +368,9 @@ class MoonEPConfig:
     # training requires E // ep_size. The planner needs enough slots to absorb
     # the worst-case skew (there is no remote-read fallback on Ascend).
     num_prefetch_slots: int = 4
-    # Ascending per-rank token capacities. Each owns one symmetric heap.
-    buckets: list[int] = dataclasses.field(default_factory=lambda: [128, 2048, 8192])
+    # Ascending per-rank token capacities; only ``buckets[-1]`` sizes the heap.
+    # ``None`` -> derived from ``ceil(max_num_batched_tokens / tp_size)``.
+    buckets: list[int] | None = None
     dispatch_aiv: int = 16
     combine_aiv: int = 48
     enable_prefetch_overlap: bool = True
@@ -389,17 +398,35 @@ class MoonEPConfig:
             return self
         if self.num_prefetch_slots <= 0:
             raise ValueError(f"moonep.num_prefetch_slots must be positive, got {self.num_prefetch_slots}")
-        if not self.buckets:
-            raise ValueError("moonep.buckets must not be empty")
-        if any(b <= 0 for b in self.buckets):
-            raise ValueError(f"moonep.buckets must be positive, got {self.buckets}")
-        if self.buckets != sorted(self.buckets):
-            raise ValueError(f"moonep.buckets must be ascending, got {self.buckets}")
-        if len(self.buckets) > 4:
-            raise ValueError(f"moonep.buckets supports at most 4 entries, got {len(self.buckets)}")
+        if self.buckets is not None:
+            if not self.buckets:
+                raise ValueError("moonep.buckets must be None (auto) or a non-empty list")
+            if any(b <= 0 for b in self.buckets):
+                raise ValueError(f"moonep.buckets must be positive, got {self.buckets}")
+            if self.buckets != sorted(self.buckets):
+                raise ValueError(f"moonep.buckets must be ascending, got {self.buckets}")
+            if len(self.buckets) > 4:
+                raise ValueError(f"moonep.buckets supports at most 4 entries, got {len(self.buckets)}")
         if self.dispatch_aiv <= 0 or self.combine_aiv <= 0:
             raise ValueError("moonep.dispatch_aiv/combine_aiv must be positive")
         return self
+
+
+def resolve_moonep_buckets(
+    buckets: list[int] | None,
+    max_num_batched_tokens: int,
+    tp_size: int,
+) -> list[int]:
+    """Return the effective bucket list (auto-derived when ``buckets`` is None).
+
+    The derived bucket is the largest per-rank MoE token count the scheduler
+    can hand to one step: vLLM-ascend slices a batch across the TP group before
+    the MoE layer, so that is ``ceil(max_num_batched_tokens / tp_size)``.
+    """
+    if buckets is not None:
+        return list(buckets)
+    per_rank = -(-int(max_num_batched_tokens) // max(1, int(tp_size)))
+    return [per_rank]
 
 
 @config

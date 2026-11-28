@@ -47,7 +47,7 @@ from vllm.logger import logger
 
 from vllm.distributed.parallel_state import get_ep_group
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, resolve_moonep_buckets
 
 _MOONEP_MODULE: Any = None
 _MOONEP_IMPORT_ERROR: BaseException | None = None
@@ -543,6 +543,7 @@ class MoonEPRuntime:
         if cls._instance is not None:
             # Layers share one Buffer; destroy it exactly once.
             cls._instance._layers.clear()
+            cls._instance._scratch.clear()
             if cls._instance._buffer is not None:
                 cls._instance._buffer.destroy()
         cls._instance = None
@@ -574,19 +575,43 @@ class MoonEPRuntime:
         self.num_layers = int(getattr(cfg, "num_layers", 0))
         self.inference_mode = self.num_layers > 0
 
-        # Single bucket for now: the selector only routes batches above the
-        # MC2 capacity to MoonEP, so the padding waste stays bounded. A bucket
-        # pool is a follow-up once the weight heap is decoupled from S.
-        #
-        # ``buckets`` 与 MoonEP 的 S 都是**每 rank** 的 token 容量: 实测
-        # vLLM-ascend 在 TP 组内已经把 token 按 rank 分片 (batch_descriptor
-        # 的 num_tokens=2048 对应每 rank 128 个), 所以 bucket 直接就是每
-        # rank 的上界, 不需要再除以 R。
-        raw_bucket = int(cfg.buckets[-1])
-        self.capacity = raw_bucket
+        # Single bucket for now: only ``buckets[-1]`` sizes the heap (a bucket
+        # pool is blocked by aclshmem's single-session rule). ``bucket`` is the
+        # **per-rank** token capacity: vLLM-ascend already splits a batch across
+        # the TP group before the MoE layer, so it does not divide by R here.
+        # ``None`` means auto — resolved once in the platform config, this is a
+        # lazy fallback for direct callers (tests, non-platform entry points).
+        buckets = cfg.buckets
+        if buckets is None:
+            from vllm.config import get_current_vllm_config_or_none
+
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is None:
+                raise ValueError(
+                    "moonep.buckets is None (auto) but no VllmConfig is available to "
+                    "derive it; set additional_config.moonep.buckets explicitly."
+                )
+            buckets = resolve_moonep_buckets(
+                None,
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                vllm_config.parallel_config.tensor_parallel_size,
+            )
+        self.capacity = int(buckets[-1])
         self.release_source_weights = bool(
             getattr(cfg, "release_source_weights", False)
         ) and self.inference_mode
+
+        # ── cross-layer scratch (inference only) ───────────────────────
+        # MoE layers run one after another, so a single block per shape/dtype
+        # serves everyone. Pooling matters because the allocator runs with
+        # ``expandable_segments:True`` (vllm-ascend default): a per-layer fresh
+        # allocation empties its segment on release and the next layer maps it
+        # again (aclrtMallocPhysical/FreePhysical + UnmapMem), ~2.3 s per 64K
+        # prefill step. Reusing the block keeps the segment non-empty.
+        # ``MOONEP_SCRATCH_POOL=0`` disables it for A/B runs.
+        self._scratch_on = self.inference_mode and os.environ.get(
+            "MOONEP_SCRATCH_POOL", "1") == "1"
+        self._scratch: dict[tuple, torch.Tensor] = {}
 
         _apply_env(cfg)
         self._layers: dict[int, MoonEPLayerState] = {}
@@ -594,6 +619,20 @@ class MoonEPRuntime:
         # ``id()`` of the layer whose expert shard currently sits in the heap;
         # None until the first upload. Links are kept alive by ``_layers``.
         self.weight_owner: int | None = None
+
+    def scratch(self, shape, dtype) -> torch.Tensor | None:
+        """Reusable activation block shared by all MoE layers (or ``None``).
+
+        ``None`` means pooling is disabled and the caller must allocate.
+        """
+        if not self._scratch_on:
+            return None
+        key = (tuple(shape), dtype)
+        t = self._scratch.get(key)
+        if t is None:
+            t = torch.empty(shape, dtype=dtype, device=f"npu:{torch.npu.current_device()}")
+            self._scratch[key] = t
+        return t
 
     def shared_buffer(self):
         """The process-wide Buffer, created on first touch."""
@@ -619,6 +658,11 @@ class MoonEPRuntime:
             explicitly_destroy=True,
             home_layers=self.num_layers if self.inference_mode else 0,
             with_grad=not self.inference_mode,
+            # Serial inference layers: reuse the private snapshot [NvS, H]
+            # instead of allocating/freeing it per layer (see scratch note in
+            # ``__init__``). Training keeps the default (fresh block, caller
+            # owns its lifetime).
+            reuse_scratch=self._scratch_on,
         )
         logger.info(
             "MoonEP Buffer created (rank %d/%d, S=%d, H=%d, Hp=%d, K=%d, E=%d, B=%d, "
@@ -661,8 +705,16 @@ class MoonEPRuntime:
             )
         if num_tokens == self.capacity:
             return x, num_tokens
-        pad = x.new_zeros((self.capacity - num_tokens, *x.shape[1:]))
-        return torch.cat([x, pad], dim=0), num_tokens
+        # Reuse one block per shape instead of allocating a fresh padded copy:
+        # the pad rows must be re-zeroed every call, but the block itself never
+        # leaves the allocator segment (see ``MoonEPRuntime.scratch``).
+        buf = self.scratch((self.capacity, *x.shape[1:]), x.dtype)
+        if buf is None:
+            pad = x.new_zeros((self.capacity - num_tokens, *x.shape[1:]))
+            return torch.cat([x, pad], dim=0), num_tokens
+        buf[:num_tokens].copy_(x)
+        buf[num_tokens:].zero_()
+        return buf, num_tokens
 
 
 def moonep_land_weights(layer: torch.nn.Module, moe_config) -> bool:
