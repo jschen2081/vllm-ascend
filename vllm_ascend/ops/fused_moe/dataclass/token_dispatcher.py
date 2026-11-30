@@ -80,8 +80,11 @@ class MoEMoonEPCombineMetadata:
     plan: Any
     route_weights_nvs: torch.Tensor  # [S*K] fp32, token-major (dispatch order)
     slot_route_weights: torch.Tensor  # [NvS] fp32, slot order (hidden_nvsh rows)
-    num_tokens: int  # 本 rank 的 token 数 (pad 到 capacity 之前的真实值)
+    num_tokens: int  # 本 rank 的 token 数 (pad 之前的真实值)
     layer_state: Any  # MoonEPLayerState
+    # ★ 本次运行的每 rank token 数 (NvS_run 口径; 堆仍是 capacity)。combine 按它
+    #   解码 dst / 分配输出, 缺省由快照行数推出。
+    s_run: int = 0
 
 
 @dataclass(frozen=True, slots=True)

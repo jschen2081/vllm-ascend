@@ -29,7 +29,10 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    get_mc2_tokens_capacity,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -750,6 +753,16 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         return output
 
 
+def _moonep_tp_size() -> int:
+    """TP size for MoonEP's per-rank token math (1 when not initialized)."""
+    try:
+        from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
+
+        return int(get_tensor_model_parallel_world_size())
+    except Exception:  # noqa: BLE001 - unit tests / non-distributed paths
+        return 1
+
+
 class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
     """MoonEP dispatch/combine over a static per-rank slot capacity.
 
@@ -826,9 +839,20 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         topk_ids = torch.where(invalid, torch.zeros_like(topk_ids), topk_ids)
         topk_weights = torch.where(invalid, torch.zeros_like(topk_weights), topk_weights)
 
-        hidden_states, _ = rt.pad_to_capacity(hidden_states)
-        topk_ids, _ = rt.pad_to_capacity(topk_ids)
-        topk_weights, _ = rt.pad_to_capacity(topk_weights)
+        # ★ NvS_capacity / NvS_run 分离 (2026-11-28): pad to the *running* sized
+        #   bucket, not the heap capacity. ``s_run`` comes from the DP-reduced
+        #   ``max_tokens_across_dp`` (identical on every EP rank) divided by TP,
+        #   which is the same quantity ``padded_length`` is built from — so it
+        #   matches the acl-graph capture size exactly and a 1-token decode step
+        #   only pays for 1 token (the heap/views/comm regions stay capacity-sized).
+        s_run = rt.s_run_for(
+            num_tokens,
+            _EXTRA_CTX.max_tokens_across_dp,
+            _moonep_tp_size(),
+        )
+        hidden_states = rt.pad_to_size(hidden_states, s_run)
+        topk_ids = rt.pad_to_size(topk_ids, s_run)
+        topk_weights = rt.pad_to_size(topk_weights, s_run)
 
         # Fixed-length [E] device scatter-add instead of ``torch.bincount``:
         # bincount goes through a host scalar round-trip on NPU
@@ -841,11 +865,13 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
             hidden_states, topk_weights, topk_ids, tokens_per_expert
         )
         dispatch_done.wait()
-        local_counts = state.local_counts(cu_seqlens)
+        local_counts = state.local_counts(cu_seqlens, s_run)
         # ``route_weights_nvs`` comes back token-major; the expert MLP reads the
         # slots row for row, so re-order once here (device-side scatter + EP
         # all-reduce, matching the training-side assembly).
-        slot_route_weights = state.slot_route_weights(plan, route_weights_nvs, hidden_nvsh.shape[0])
+        slot_route_weights = state.slot_route_weights(
+            plan, route_weights_nvs, hidden_nvsh.shape[0], s_run
+        )
 
         return MoETokenDispatchOutput(
             hidden_states=hidden_nvsh,
@@ -855,6 +881,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
                 plan=plan,
                 route_weights_nvs=route_weights_nvs,
                 slot_route_weights=slot_route_weights,
+                s_run=s_run,
                 num_tokens=num_tokens,
                 layer_state=state,
             ),
@@ -869,6 +896,8 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         if bias is not None:
             raise NotImplementedError("MoonEP combine does not support a bias term.")
         meta = combine_metadata
-        output, combine_done = meta.layer_state.combine(meta.plan, hidden_states, meta.num_tokens)
+        output, combine_done = meta.layer_state.combine(
+            meta.plan, hidden_states, meta.num_tokens, s_run=getattr(meta, "s_run", 0)
+        )
         combine_done.wait()
         return output.reshape(meta.num_tokens, output.shape[-1])

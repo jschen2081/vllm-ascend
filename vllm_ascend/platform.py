@@ -1301,7 +1301,7 @@ def _apply_moonep_config_policy(vllm_config: VllmConfig, ascend_config: AscendCo
        batch budget (``ceil(max_num_batched_tokens / tp_size)``, the largest
        per-rank token count a single step can reach after vLLM-ascend
        splits the batch across the TP group). Explicit values must cover that
-       bound; a smaller heap only fails later inside ``pad_to_capacity``.
+       bound; a smaller heap only fails later inside ``pad_to_size``.
     2. ``moonep.graph=False`` refuses to be captured (MoonEP's handshake state
        must not be frozen into an acl graph), so instead of requiring
        ``--enforce-eager`` on the command line we turn the cudagraph mode off

@@ -452,16 +452,20 @@ class MoonEPLayerState:
         layer = self.layer_index if rt.inference_mode else 0
         return self.buffer.prefetch_weight(plan, async_finish=async_finish, layer=layer)
 
-    def combine(self, plan, hidden_nvsh: torch.Tensor, num_tokens: int, async_finish: bool = True):
+    def combine(self, plan, hidden_nvsh: torch.Tensor, num_tokens: int,
+                async_finish: bool = True, s_run: int = 0):
+        """K-sum the expert outputs back to ``[s_run, H]`` then cut to ``num_tokens``."""
+        s_run = int(s_run) if s_run else int(hidden_nvsh.shape[0]) // self.runtime.K
         if async_finish:
             out, _, _, done = self.buffer.combine(
-                plan=plan, hidden_nvsh=hidden_nvsh, async_finish=True
+                plan=plan, hidden_nvsh=hidden_nvsh, async_finish=True, s_run=s_run
             )
             return out[:num_tokens], done
-        out, _, _ = self.buffer.combine(plan=plan, hidden_nvsh=hidden_nvsh)
+        out, _, _ = self.buffer.combine(plan=plan, hidden_nvsh=hidden_nvsh, s_run=s_run)
         return out[:num_tokens], None
 
-    def slot_route_weights(self, plan, route_weights_nvs: torch.Tensor, n_rows: int) -> torch.Tensor:
+    def slot_route_weights(self, plan, route_weights_nvs: torch.Tensor, n_rows: int,
+                           s_run: int | None = None) -> torch.Tensor:
         """Turn token-major ``[S*K]`` route weights into this rank's slot order.
 
         ``dispatch`` returns the weights in the caller's token order (row
@@ -485,7 +489,10 @@ class MoonEPLayerState:
         Returns ``[n_rows]`` fp32; slots with no owner (padding tail) stay 0.
         """
         rt = self.runtime
-        nvs = rt.capacity * rt.K
+        # ★ 分离后只处理本次运行的 slot 空间 [0, R*nvs_run):
+        #   nvs_run = s_run*K; 默认由快照行数 (n_rows = nvS_run) 推出。
+        s_run = int(s_run) if s_run else n_rows // rt.K
+        nvs = s_run * rt.K
         dev = route_weights_nvs.device
         flat = route_weights_nvs.reshape(-1)[:nvs].to(torch.float32)
         dst = plan.dst.reshape(-1).to(torch.int64)
@@ -502,17 +509,18 @@ class MoonEPLayerState:
         return full[lo : lo + n_rows]
 
     # ── planning helpers ────────────────────────────────────────────
-    def local_counts(self, cu_seqlens: torch.Tensor) -> torch.Tensor:
+    def local_counts(self, cu_seqlens: torch.Tensor, s_run: int | None = None) -> torch.Tensor:
         """Fold the global ``cu_seqlens[E+B]`` into this rank's ``[epn+B]`` counts.
 
         Rows ``[rank*epn, (rank+1)*epn)`` are the home experts and
         ``[E, E+B)`` the prefetch slots. Other experts' segments are empty on
         this rank, so dropping them preserves the dispatched row order.
 
-        The dispatched buffer always has ``capacity * K`` rows; rows past the
-        last valid segment are padding (zero activations, zero route weight).
-        They are folded into the final slot so grouped GEMM emits the full
-        ``[capacity * K, H]`` buffer that ``combine`` expects — otherwise its
+        The dispatched buffer has ``s_run * K`` rows for this step (capacity
+        stays the heap size; the kernel only fills the running slots); rows
+        past the last valid segment are padding (zero activations, zero route
+        weight). They are folded into the final slot so grouped GEMM emits the
+        full ``[s_run * K, H]`` buffer that ``combine`` expects — otherwise its
         output would stop at the last real token.
 
         The result is int64: ``npu_grouped_matmul`` rejects int32 ``group_list``
@@ -522,7 +530,9 @@ class MoonEPLayerState:
         seg = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
         lo, hi = rt.ep_rank * rt.epn, (rt.ep_rank + 1) * rt.epn
         counts = torch.cat([seg[lo:hi], seg[rt.E : rt.E + rt.B]]).to(torch.int64)
-        counts[-1] += rt.capacity * rt.K - counts.sum()
+        # ★ 只补齐运行 S 的 slot 数 (容量只决定堆大小, 不再放大 GMM 计算量)。
+        s_run = int(s_run) if s_run else rt.capacity
+        counts[-1] += s_run * rt.K - counts.sum()
         return counts
 
 
@@ -694,27 +704,49 @@ class MoonEPRuntime:
             self._layers[key] = state
         return state
 
-    def pad_to_capacity(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
-        """Pad rows to the static capacity and return ``(padded, num_tokens)``."""
+    def s_run_for(self, num_tokens: int, max_tokens_across_dp: int | None = None,
+                  tp_size: int = 1) -> int:
+        """运行 S (每 rank token 数) for this step.
+
+        ``NvS_capacity`` (``self.capacity``) stays the Buffer/heap size; the
+        kernel only scans the first ``s_run * K`` slots, so a 1-token decode
+        step costs 1/K of a full-capacity step. ``s_run`` **must be identical
+        on every rank of the EP group** — the communication regions and the
+        packed ``dst`` encoding are cross-rank — so it is derived from the
+        DP-reduced ``max_tokens_across_dp`` (already all-reduced by the
+        framework) divided by the TP size, not from this rank's own batch.
+        """
+        if max_tokens_across_dp is None:
+            return int(num_tokens)
+        return -(-int(max_tokens_across_dp) // max(1, int(tp_size)))
+
+    def pad_to_size(self, x: torch.Tensor, size: int) -> torch.Tensor:
+        """Pad/truncate-free copy of ``x`` to exactly ``size`` rows."""
         num_tokens = x.shape[0]
-        if num_tokens > self.capacity:
+        if size > self.capacity:
             raise ValueError(
-                f"MoonEP static capacity exceeded: {num_tokens} tokens/rank > S={self.capacity} "
+                f"MoonEP static capacity exceeded: {size} tokens/rank > S={self.capacity} "
                 f"(global bucket {self.capacity * self.R}). "
                 "Add a larger bucket or lower max_num_batched_tokens."
             )
-        if num_tokens == self.capacity:
-            return x, num_tokens
+        if num_tokens > size:
+            raise ValueError(
+                f"MoonEP run size exceeded: {num_tokens} tokens/rank > s_run={size} "
+                f"(capacity {self.capacity}). The DP-reduced max_tokens_across_dp / tp "
+                "must cover every rank's batch."
+            )
+        if num_tokens == size:
+            return x
         # Reuse one block per shape instead of allocating a fresh padded copy:
         # the pad rows must be re-zeroed every call, but the block itself never
         # leaves the allocator segment (see ``MoonEPRuntime.scratch``).
-        buf = self.scratch((self.capacity, *x.shape[1:]), x.dtype)
+        buf = self.scratch((size, *x.shape[1:]), x.dtype)
         if buf is None:
-            pad = x.new_zeros((self.capacity - num_tokens, *x.shape[1:]))
-            return torch.cat([x, pad], dim=0), num_tokens
+            pad = x.new_zeros((size - num_tokens, *x.shape[1:]))
+            return torch.cat([x, pad], dim=0)
         buf[:num_tokens].copy_(x)
         buf[num_tokens:].zero_()
-        return buf, num_tokens
+        return buf
 
 
 def moonep_land_weights(layer: torch.nn.Module, moe_config) -> bool:
