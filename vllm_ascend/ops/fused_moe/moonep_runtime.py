@@ -630,6 +630,67 @@ class MoonEPRuntime:
         # None until the first upload. Links are kept alive by ``_layers``.
         self.weight_owner: int | None = None
 
+        # ── optional remote-stats max (sizing ``num_prefetch_slots``) ──
+        # ``MOONEP_REMOTE_STATS=1`` makes the planner attach ``remote_stats_max``
+        # (device amax of the [R, 2] table: per-destination remote expert count,
+        # home prefetch count). We fold it into a device accumulator here —
+        # no host read per layer — and ``MOONEP_REMOTE_STATS_LOG=N`` prints it
+        # (one sync) every N plans. Both off by default: the main path allocates
+        # nothing and the planner computes nothing extra.
+        self._rs_stats_on = os.environ.get("MOONEP_REMOTE_STATS", "0").strip().lower() \
+            not in ("", "0", "false", "off", "no")
+        self._rs_acc: torch.Tensor | None = None
+        self._rs_plans = 0
+        try:
+            self._rs_log_every = int(os.environ.get("MOONEP_REMOTE_STATS_LOG", "0"))
+        except ValueError:
+            self._rs_log_every = 0
+
+    def track_remote_stats(self, plan) -> None:
+        """Fold ``plan.remote_stats_max`` into a device accumulator (no D2H).
+
+        Active only with ``MOONEP_REMOTE_STATS=1``; a no-op otherwise. Column 0
+        is the per-destination remote expert count — the quantity that must stay
+        ``<= num_prefetch_slots`` or the planner silently folds the overflow
+        into the last slot — and column 1 is the home-prefetch count. The
+        accumulator holds the max over the window, so a decode/prefill run shows
+        the worst routing skew it actually hit.
+
+        ``MOONEP_REMOTE_STATS_LOG=N`` prints and resets it every N plans. The
+        print is skipped while a graph is being captured (the host read would
+        abort the capture); with ``cudagraph_mode=FULL_DECODE_ONLY`` this still
+        covers eager prefill, which is where the skew peaks. Replayed decode
+        steps keep accumulating on device without logging.
+        """
+        if not self._rs_stats_on:
+            return
+        m = getattr(plan, "remote_stats_max", None)
+        if m is None:
+            return
+        if self._rs_acc is None:
+            self._rs_acc = torch.zeros(2, dtype=torch.int32, device=m.device)
+        torch.maximum(self._rs_acc, m, out=self._rs_acc)
+        self._rs_plans += 1
+        n = self._rs_log_every
+        if n <= 0 or self._rs_plans % n != 0:
+            return
+        npu = getattr(torch, "npu", None)
+        fn = getattr(npu, "is_current_stream_capturing", None)
+        if fn is not None:
+            try:
+                if bool(fn()):
+                    return
+            except Exception:  # noqa: BLE001 - backend without capture support
+                pass
+        vals = self._rs_acc.tolist()
+        logger.info(
+            "MoonEP remote_stats max (rank %d, last %d plans): remote_experts_per_dest=%d, "
+            "home_prefetch=%d, num_prefetch_slots B=%d%s",
+            self.ep_rank, n, vals[0], vals[1], self.B,
+            " — MAX > B, routing skew exceeds the prefetch slots" if vals[0] > self.B else "",
+        )
+        self._rs_acc.zero_()
+
     def scratch(self, shape, dtype) -> torch.Tensor | None:
         """Reusable activation block shared by all MoE layers (or ``None``).
 

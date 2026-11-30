@@ -864,6 +864,9 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         hidden_nvsh, route_weights_nvs, cu_seqlens, plan, dispatch_done = state.dispatch(
             hidden_states, topk_weights, topk_ids, tokens_per_expert
         )
+        # Optional (MOONEP_REMOTE_STATS=1, off by default): device-side max of
+        # the per-destination remote-expert count, to check it stays <= B.
+        rt.track_remote_stats(plan)
         dispatch_done.wait()
         local_counts = state.local_counts(cu_seqlens, s_run)
         # ``route_weights_nvs`` comes back token-major; the expert MLP reads the
