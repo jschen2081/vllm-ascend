@@ -124,6 +124,11 @@ class MoonEPLayerState:
         # Buffer's first dispatch/combine, not in its constructor.
         self._weight_full_views: list[torch.Tensor | None] | None = None
         self._proj_views: dict[tuple[int, int], torch.Tensor] = {}
+        # ``prefetch_overlap``: the plan's prefetch was already launched
+        # on the prefetch stream from inside ``buffer.dispatch`` (see
+        # ``MoonEPLayerState.dispatch``); ``prefetch()`` consumes this plan
+        # identity and returns None so the caller skips its own wait.
+        self._prefetched_plan = None
 
     # ── weights ─────────────────────────────────────────────────────
     def weight_2proj_view(self, projection: int, slot: int = 2) -> torch.Tensor:
@@ -422,6 +427,7 @@ class MoonEPLayerState:
         topk_ids: torch.Tensor,
         tokens_per_expert: torch.Tensor,
         async_finish: bool = True,
+        prefetch_hook=None,
     ):
         """Dispatch this rank's tokens.
 
@@ -433,13 +439,40 @@ class MoonEPLayerState:
         ``async_finish`` defaults to True so the buffer skips its
         ``aclrtSynchronizeStream``; the returned event is a device-side
         dependency the caller waits on (``event.wait()``), which is graph-safe.
+
+        ``prefetch_hook``: forwarded to ``buffer.dispatch`` while a plan exists
+        and the dispatch kernel has not been launched. ``inference_mode`` wires
+        it to :meth:`prefetch` when ``prefetch_overlap`` is on (config default).
         """
+        rt = self.runtime
+        hook = prefetch_hook
+        if hook is None and async_finish and rt.inference_mode and rt.prefetch_overlap:
+            # ``prefetch_overlap``: launch this layer's prefetch from the
+            # plan-ready / dispatch-not-yet-launched window that ``buffer.dispatch``
+            # exposes, on the dedicated prefetch stream. Write regions are disjoint
+            # (prefetch writes the [epn, epn+B) slot rows; dispatch writes the
+            # hidden / weights / status segments), and ``buffer.dispatch`` folds
+            # the returned event into its done event via ``wait_events``, so the
+            # caller's ``done.wait()`` still covers both kernels.
+            pf_stream = self.buffer.prefetch_stream
+
+            def hook(plan):
+                done = self.buffer.prefetch_weight(
+                    plan,
+                    async_finish=True,
+                    layer=self.layer_index if rt.inference_mode else 0,
+                    stream=pf_stream,
+                )
+                self._prefetched_plan = plan
+                return done
+
         result = self.buffer.dispatch(
             hidden_sh,
             topk_weights.to(torch.float32),
             topk_ids.to(torch.int32),
             tokens_per_expert,
             async_finish=async_finish,
+            prefetch_hook=hook,
         )
         if async_finish:
             hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done = result
@@ -447,10 +480,19 @@ class MoonEPLayerState:
         hidden_nvsh, route_weights_nvs, cu_seqlens, plan = result
         return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, None
 
-    def prefetch(self, plan, async_finish: bool = True):
+    def prefetch(self, plan, async_finish: bool = True, stream=None):
         rt = self.runtime
+        # ``prefetch_overlap``: ``dispatch`` already launched this plan's
+        # prefetch on the prefetch stream and folded it into its done event.
+        # Consume the marker and report "nothing to wait for" — the layer code's
+        # ``prefetch_done.wait()`` then becomes a no-op. There is no duplicate
+        # transfer: ``buffer.prefetch_weight`` is not called a second time.
+        if self._prefetched_plan is plan:
+            self._prefetched_plan = None
+            return None
         layer = self.layer_index if rt.inference_mode else 0
-        return self.buffer.prefetch_weight(plan, async_finish=async_finish, layer=layer)
+        return self.buffer.prefetch_weight(
+            plan, async_finish=async_finish, layer=layer, stream=stream)
 
     def combine(self, plan, hidden_nvsh: torch.Tensor, num_tokens: int,
                 async_finish: bool = True, s_run: int = 0):
@@ -577,7 +619,23 @@ class MoonEPRuntime:
         self.Hp = int(moe_config.intermediate_size_per_partition)
         self.K = int(moe_config.experts_per_token)
         self.B = int(cfg.num_prefetch_slots)
-        self.prefetch_overlap = bool(cfg.enable_prefetch_overlap)
+        # ── overlap switches (both default ON, config field is authoritative) ──
+        # ``prefetch_overlap``: run the per-layer weight prefetch on the dedicated
+        # prefetch stream in the plan-ready / dispatch-not-yet-launched window,
+        # so it overlaps the dispatch kernel. ``slot_rw_overlap``: defer
+        # ``dispatch_done.wait()`` past ``local_counts``/``slot_route_weights``
+        # (neither reads dispatch output) so their scatter + EP all-reduce
+        # overlap the dispatch too. Set the config field to false to restore the
+        # original serial schedule. There is no environment-variable override:
+        # vLLM rebuilds the worker environment, so ``MOONEP_*`` exported before
+        # ``vllm serve`` never reaches this runtime. See the comments at each
+        # call site.
+        self.prefetch_overlap = bool(getattr(cfg, "prefetch_overlap", True))
+        self.slot_rw_overlap = bool(getattr(cfg, "slot_rw_overlap", True))
+        logger.info(
+            "MoonEP overlap flags (rank %d): prefetch_overlap=%s slot_rw_overlap=%s",
+            self.ep_rank, self.prefetch_overlap, self.slot_rw_overlap,
+        )
 
         # Inference layout: one home slice per MoE layer, no fp32 grad heap.
         # ``num_layers=0`` keeps the training layout (single shared home,

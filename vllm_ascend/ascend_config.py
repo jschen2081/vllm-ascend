@@ -373,7 +373,19 @@ class MoonEPConfig:
     buckets: list[int] | None = None
     dispatch_aiv: int = 16
     combine_aiv: int = 48
-    enable_prefetch_overlap: bool = True
+    # ── overlap switches (default ON = 2026-11-30 A/B baseline) ──
+    # ``prefetch_overlap``: the per-layer weight prefetch is launched from the
+    #   plan-ready / dispatch-not-yet-launched window that ``buffer.dispatch``
+    #   exposes, on a dedicated prefetch stream, so it overlaps the dispatch
+    #   kernel (16 并发 32k/64k: −4.6% / −3.4%). ``slot_rw_overlap``:
+    #   ``dispatch_done.wait()`` is deferred past ``local_counts`` /
+    #   ``slot_route_weights`` so their scatter + EP all-reduce overlap dispatch
+    #   too (−2.2% / −2.7%; combined with the above −6.1% / −5.2%). Set either
+    #   to false for the original serial schedule. Config fields (not env)
+    #   because vLLM rebuilds the worker environment, so ``MOONEP_*`` exported
+    #   before ``vllm serve`` does not reach the MoonEP runtime.
+    prefetch_overlap: bool = True
+    slot_rw_overlap: bool = True
     # Inference weight layout (number of MoE layers in the model): give every
     # MoE layer its own home rows in an out-of-heap VMM window (``home_layers``),
     # drop the fp32 grad heap, and land each layer's shard into that slice once

@@ -867,7 +867,14 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         # Optional (MOONEP_REMOTE_STATS=1, off by default): device-side max of
         # the per-destination remote-expert count, to check it stays <= B.
         rt.track_remote_stats(plan)
-        dispatch_done.wait()
+        # ★ slot_rw_overlap (config field, default on): ``local_counts`` and
+        #   ``slot_route_weights`` only read ``plan`` and this rank's route
+        #   weights — not the dispatched rows. Deferring the wait past them lets
+        #   their scatter + EP all-reduce run concurrently with the dispatch
+        #   (and prefetch) kernels on the comm/prefetch streams. The wait still
+        #   lands before ``hidden_nvsh`` reaches GMM1.
+        if not rt.slot_rw_overlap:
+            dispatch_done.wait()
         local_counts = state.local_counts(cu_seqlens, s_run)
         # ``route_weights_nvs`` comes back token-major; the expert MLP reads the
         # slots row for row, so re-order once here (device-side scatter + EP
@@ -875,6 +882,8 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         slot_route_weights = state.slot_route_weights(
             plan, route_weights_nvs, hidden_nvsh.shape[0], s_run
         )
+        if rt.slot_rw_overlap:
+            dispatch_done.wait()
 
         return MoETokenDispatchOutput(
             hidden_states=hidden_nvsh,
