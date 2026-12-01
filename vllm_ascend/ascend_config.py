@@ -393,6 +393,14 @@ class MoonEPConfig:
     # disables it and falls back to the training layout (one shared in-heap
     # home, per-layer re-upload).
     num_layers: int = 0
+    # Slot-ring reuse depth P for the per-layer prefetch slots (方案 A).
+    # P > 0 collapses the physical pages of every layer's B prefetch slots into
+    # only 2P rolling blocks (layer L maps to block L % 2P; the local VA layout
+    # is unchanged, so the GMM ``[epn+B]`` single-segment view still holds).
+    # Saves ``(num_layers - 2P) * B * (rowP0 + rowP1)`` of HBM and shrinks the
+    # shmem-registered home window from ``layers*(epn+B)`` to ``layers*epn``
+    # rows. 0 disables (full per-layer slots). Requires ``num_layers > 0``.
+    prefetch_layers: int = 2
     # Release the original ``w13_weight``/``w2_weight`` parameters once their
     # shard has been landed in the per-layer home window. Halves the resident
     # expert-weight footprint at the cost of losing the plain parameters (only
@@ -410,6 +418,13 @@ class MoonEPConfig:
             return self
         if self.num_prefetch_slots <= 0:
             raise ValueError(f"moonep.num_prefetch_slots must be positive, got {self.num_prefetch_slots}")
+        if self.prefetch_layers < 0:
+            raise ValueError(f"moonep.prefetch_layers must be >= 0, got {self.prefetch_layers}")
+        if self.prefetch_layers > 0 and self.num_layers <= 0:
+            raise ValueError("moonep.prefetch_layers requires num_layers > 0 (home window)")
+        if self.prefetch_layers > self.num_layers > 0:
+            raise ValueError(
+                f"moonep.prefetch_layers ({self.prefetch_layers}) must be <= num_layers ({self.num_layers})")
         if self.buckets is not None:
             if not self.buckets:
                 raise ValueError("moonep.buckets must be None (auto) or a non-empty list")

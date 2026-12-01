@@ -642,6 +642,10 @@ class MoonEPRuntime:
         # per-layer re-upload) — required when EPLB mutates expert placement.
         self.num_layers = int(getattr(cfg, "num_layers", 0))
         self.inference_mode = self.num_layers > 0
+        # 方案 A: slot 环形复用深度 P (只在推理 home 窗口布局下生效)。
+        self.prefetch_layers = int(getattr(cfg, "prefetch_layers", 2)) if self.inference_mode else 0
+        logger.info("MoonEP slot ring (rank %d): prefetch_layers=%d (layers=%d)",
+                    self.ep_rank, self.prefetch_layers, self.num_layers)
 
         # Single bucket for now: only ``buckets[-1]`` sizes the heap (a bucket
         # pool is blocked by aclshmem's single-session rule). ``bucket`` is the
@@ -787,6 +791,7 @@ class MoonEPRuntime:
             explicitly_destroy=True,
             home_layers=self.num_layers if self.inference_mode else 0,
             with_grad=not self.inference_mode,
+            prefetch_layers=self.prefetch_layers,   # ★ 方案 A: slot 环形复用
             # Serial inference layers: reuse the private snapshot [NvS, H]
             # instead of allocating/freeing it per layer (see scratch note in
             # ``__init__``). Training keeps the default (fresh block, caller
@@ -795,7 +800,7 @@ class MoonEPRuntime:
         )
         logger.info(
             "MoonEP Buffer created (rank %d/%d, S=%d, H=%d, Hp=%d, K=%d, E=%d, B=%d, "
-            "inference=%s, home_layers=%d)",
+            "inference=%s, home_layers=%d, prefetch_layers=%d)",
             self.ep_rank,
             self.R,
             capacity,
@@ -806,6 +811,7 @@ class MoonEPRuntime:
             self.B,
             self.inference_mode,
             self.num_layers if self.inference_mode else 0,
+            self.prefetch_layers,
         )
         return buf
 
