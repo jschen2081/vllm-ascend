@@ -90,7 +90,9 @@ def _apply_env(cfg) -> None:
     """
     env = {
         "MOONEP_DISPATCH_AIV": cfg.dispatch_aiv,
+        "MOONEP_PREFETCH_AIV": cfg.prefetch_aiv,
         "MOONEP_COMBINE_AIV": cfg.combine_aiv,
+        "MOONEP_PLANNING_AIV": cfg.planning_aiv,
     }
     for key, value in env.items():
         os.environ.setdefault(key, str(value))

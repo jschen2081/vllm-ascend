@@ -371,7 +371,9 @@ class MoonEPConfig:
     # Ascending per-rank token capacities; only ``buckets[-1]`` sizes the heap.
     # ``None`` -> derived from ``ceil(max_num_batched_tokens / tp_size)``.
     buckets: list[int] | None = None
-    dispatch_aiv: int = 16
+    planning_aiv: int = 16
+    prefetch_aiv: int = 16
+    dispatch_aiv: int = 32
     combine_aiv: int = 48
     # ── overlap switches (default ON = 2026-11-30 A/B baseline) ──
     # ``prefetch_overlap``: the per-layer weight prefetch is launched from the
