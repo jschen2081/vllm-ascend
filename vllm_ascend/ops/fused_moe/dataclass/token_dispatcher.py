@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import numpy as np
 import torch
@@ -61,6 +61,30 @@ class MoEAllToAllCombineMetadata:
     reversed_global_input_permutation_mapping: torch.Tensor | None
     hidden_shape: torch.Size
     hidden_shape_before_permute: torch.Size
+
+
+@dataclass(frozen=True, slots=True)
+class MoEMoonEPCombineMetadata:
+    """State carried from MoonEP dispatch to combine.
+
+    MoonEP's combine is a weightless K-sum over the expert-grouped slots, so
+    the plan and the padded token count must survive until then. ``layer_state``
+    owns the Buffer and the layer's weight heap.
+
+    ``route_weights_nvs`` is the raw token-major ``[S*K]`` return of dispatch;
+    it is kept only for reference. The weights actually applied to the expert
+    activations are ``slot_route_weights`` — same values re-ordered to the
+    dispatched row order by ``MoonEPLayerState.slot_route_weights``.
+    """
+
+    plan: Any
+    route_weights_nvs: torch.Tensor  # [S*K] fp32, token-major (dispatch order)
+    slot_route_weights: torch.Tensor  # [NvS] fp32, slot order (hidden_nvsh rows)
+    num_tokens: int  # 本 rank 的 token 数 (pad 之前的真实值)
+    layer_state: Any  # MoonEPLayerState
+    # ★ 本次运行的每 rank token 数 (NvS_run 口径; 堆仍是 capacity)。combine 按它
+    #   解码 dst / 分配输出, 缺省由快照行数推出。
+    s_run: int = 0
 
 
 @dataclass(frozen=True, slots=True)

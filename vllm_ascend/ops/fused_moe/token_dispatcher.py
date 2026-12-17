@@ -29,7 +29,10 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    get_mc2_tokens_capacity,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -44,6 +47,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEAllGatherCombineMetadata,
     MoEAllToAllCombineMetadata,
     MoEMC2CombineMetadata,
+    MoEMoonEPCombineMetadata,
     MoETokenDispatchInput,
     MoETokenDispatchOutput,
     TMoECombineMetadata,
@@ -797,3 +801,165 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         )
         output = output.view(combine_metadata.hidden_shape)
         return output
+
+
+def _moonep_tp_size() -> int:
+    """TP size for MoonEP's per-rank token math (1 when not initialized)."""
+    try:
+        from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
+
+        return int(get_tensor_model_parallel_world_size())
+    except Exception:  # noqa: BLE001 - unit tests / non-distributed paths
+        return 1
+
+
+class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
+    """MoonEP dispatch/combine over a static per-rank slot capacity.
+
+    MoonEP fixes ``NvS = S * K`` when the Buffer is created, so this dispatcher
+    pads each batch to the runtime's bucket capacity and relies on ``combine``
+    to truncate back to the real token count. Dispatch returns the
+    expert-grouped ``[NvS, H]`` activation directly — there is no per-token
+    topk tensor afterwards; route weights come back in slot order.
+
+    The owning ``MoonEPCommImpl`` sets ``_layer`` before each forward so the
+    dispatcher can resolve the layer's weight heap.
+    """
+
+    def __init__(self, moe_config, **kwargs):
+        super().__init__(**kwargs)
+        self.moe_config = moe_config
+        self._runtime = None
+        self._layer = None
+
+    @property
+    def runtime(self):
+        if self._runtime is None:
+            from vllm_ascend.ops.fused_moe.moonep_runtime import MoonEPRuntime
+
+            self._runtime = MoonEPRuntime.get(self.moe_config)
+        return self._runtime
+
+    def token_dispatch(
+        self,
+        token_dispatch_input: MoETokenDispatchInput,
+    ) -> MoETokenDispatchOutput[MoEMoonEPCombineMetadata]:
+        if self._layer is None:
+            raise RuntimeError("TokenDispatcherWithMoonEP._layer must be set by MoonEPCommImpl before dispatch")
+
+        hidden_states = token_dispatch_input.hidden_states
+        if hidden_states.dtype != torch.bfloat16:
+            raise NotImplementedError(
+                f"MoonEP supports BF16 activations only, got {hidden_states.dtype}. "
+                "Disable quantization for additional_config.moonep."
+            )
+        if token_dispatch_input.quant.is_quant:
+            raise NotImplementedError("MoonEP does not support quantized dispatch yet.")
+
+        rt = self.runtime
+        state = rt.layer_state(self._layer)
+        # Every layer shares one Buffer. In inference mode each layer owns a
+        # home slice and this uploads once (then no-ops); otherwise the heap
+        # holds whichever layer was used last and is re-uploaded on switch.
+        # Either way the first call is what materializes the workspace.
+        state.upload_weights(self._layer)
+
+        topk_ids = token_dispatch_input.topk_ids.to(torch.int32)
+        topk_weights = token_dispatch_input.topk_weights.to(torch.float32)
+        num_tokens = hidden_states.shape[0]
+
+        if token_dispatch_input.routing.apply_router_weight_on_input:
+            if topk_ids.size(1) != 1:
+                raise NotImplementedError("apply_router_weight_on_input requires top-1 routing")
+            hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
+
+        # Do not re-slice tokens across EP ranks here: vLLM already hands every
+        # rank its own share — in prefill the prepared activations are sliced by
+        # ``tp_size`` before reaching the dispatcher, and in decode each rank
+        # owns a different token. Slicing again would drop tokens and broadcast
+        # rank 0's result to everyone.
+
+        # MoonEP's planner has no sentinel for invalid expert ids: map negative
+        # ids (engine padding) to expert 0 with zero route weight, so the rows
+        # still take part in routing without affecting the result. The mask is
+        # applied unconditionally: branching on ``bool(invalid.any())`` would be
+        # a host scalar read (LocalScalarDenseNpu) that breaks acl-graph capture,
+        # while covering all [S*K] entries costs nothing.
+        invalid = topk_ids < 0
+        topk_ids = torch.where(invalid, torch.zeros_like(topk_ids), topk_ids)
+        topk_weights = torch.where(invalid, torch.zeros_like(topk_weights), topk_weights)
+
+        # ★ NvS_capacity / NvS_run 分离 (2026-11-28): pad to the *running* sized
+        #   bucket, not the heap capacity. ``s_run`` comes from the DP-reduced
+        #   ``max_tokens_across_dp`` (identical on every EP rank) divided by TP,
+        #   which is the same quantity ``padded_length`` is built from — so it
+        #   matches the acl-graph capture size exactly and a 1-token decode step
+        #   only pays for 1 token (the heap/views/comm regions stay capacity-sized).
+        s_run = rt.s_run_for(
+            num_tokens,
+            _EXTRA_CTX.max_tokens_across_dp,
+            _moonep_tp_size(),
+        )
+        hidden_states = rt.pad_to_size(hidden_states, s_run)
+        topk_ids = rt.pad_to_size(topk_ids, s_run)
+        topk_weights = rt.pad_to_size(topk_weights, s_run)
+
+        # Fixed-length [E] device scatter-add instead of ``torch.bincount``:
+        # bincount goes through a host scalar round-trip on NPU
+        # (LocalScalarDenseNpu), which fails during acl-graph capture. This
+        # stays on device and has a data-independent shape.
+        _ids = topk_ids.reshape(-1).to(torch.int64)
+        tokens_per_expert = torch.zeros(rt.E, dtype=torch.int32, device=_ids.device)
+        tokens_per_expert.scatter_add_(0, _ids, torch.ones_like(_ids, dtype=torch.int32))
+        hidden_nvsh, route_weights_nvs, cu_seqlens, plan, dispatch_done = state.dispatch(
+            hidden_states, topk_weights, topk_ids, tokens_per_expert
+        )
+        # Optional (MOONEP_REMOTE_STATS=1, off by default): device-side max of
+        # the per-destination remote-expert count, to check it stays <= B.
+        rt.track_remote_stats(plan)
+        # ★ slot_rw_overlap (config field, default on): ``local_counts`` and
+        #   ``slot_route_weights`` only read ``plan`` and this rank's route
+        #   weights — not the dispatched rows. Deferring the wait past them lets
+        #   their scatter + EP all-reduce run concurrently with the dispatch
+        #   (and prefetch) kernels on the comm/prefetch streams. The wait still
+        #   lands before ``hidden_nvsh`` reaches GMM1.
+        if not rt.slot_rw_overlap:
+            dispatch_done.wait()
+        local_counts = state.local_counts(cu_seqlens, s_run)
+        # ``route_weights_nvs`` comes back token-major; the expert MLP reads the
+        # slots row for row, so re-order once here (device-side scatter + EP
+        # all-reduce, matching the training-side assembly).
+        slot_route_weights = state.slot_route_weights(
+            plan, route_weights_nvs, hidden_nvsh.shape[0], s_run
+        )
+        if rt.slot_rw_overlap:
+            dispatch_done.wait()
+
+        return MoETokenDispatchOutput(
+            hidden_states=hidden_nvsh,
+            group_list=local_counts,
+            group_list_type=EXPERT_TOKEN_NUMS_TYPE_COUNT,
+            combine_metadata=MoEMoonEPCombineMetadata(
+                plan=plan,
+                route_weights_nvs=route_weights_nvs,
+                slot_route_weights=slot_route_weights,
+                s_run=s_run,
+                num_tokens=num_tokens,
+                layer_state=state,
+            ),
+        )
+
+    def token_combine(
+        self,
+        hidden_states: torch.Tensor,
+        combine_metadata: MoEMoonEPCombineMetadata,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is not None:
+            raise NotImplementedError("MoonEP combine does not support a bias term.")
+        meta = combine_metadata
+        output, combine_done = meta.layer_state.combine(
+            meta.plan, hidden_states, meta.num_tokens, s_run=getattr(meta, "s_run", 0)
+        )
+        combine_done.wait()
+        return output.reshape(meta.num_tokens, output.shape[-1])

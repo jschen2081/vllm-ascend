@@ -44,6 +44,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithAll2AllV,
     TokenDispatcherWithAllGather,
     TokenDispatcherWithMC2,
+    TokenDispatcherWithMoonEP,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -71,6 +72,10 @@ def setup_moe_comm_method(moe_config):
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
+        # MoonEP is opt-in: only construct it when explicitly enabled, so an
+        # absent moonep_ascend install cannot affect existing users.
+        if get_ascend_config().moonep.enable:
+            _MoECommMethods[_moe_config_key(MoECommType.MOONEP, moe_config)] = MoonEPCommImpl(moe_config)
     else:
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
 
@@ -713,4 +718,98 @@ class FusedMC2CommImpl(MoECommMethod):
         return FusedExpertsResult(
             routed_out=out,
             expert_tokens=expert_tokens,
+        )
+
+
+class MoonEPCommImpl(MoECommMethod):
+    """MoonEP balanced-EP backend (opt-in via ``additional_config.moonep``).
+
+    MoonEP replaces the all-to-all exchange with a planner-driven scatter into
+    a fixed ``[NvS, H]`` slot buffer: every rank receives exactly ``S * K``
+    slots no matter how skewed the router is, and a few dynamically redundant
+    experts absorb the hottest experts. ``fused_experts`` is fully overridden
+    because the expert MLP consumes the slot layout directly (no permute /
+    unpermute, no ``apply_moe_mlp``).
+
+    Prepare/finalize reuse the ALLTOALL path (TP split/gather, DP padding) —
+    MoonEP only owns the inner dispatch/combine.
+    """
+
+    def _get_token_dispatcher(self):
+        return TokenDispatcherWithMoonEP(
+            moe_config=self.moe_config,
+            top_k=self.moe_config.experts_per_token,
+            num_experts=self.moe_config.num_experts,
+            num_local_experts=self.moe_config.num_local_experts,
+        )
+
+    def _get_prepare_finalize(self):
+        return PrepareAndFinalizeWithAll2All(self.moe_config)
+
+    def fused_experts(
+        self,
+        fused_experts_input: MoEFusedExpertsInput,
+        quant_method=None,
+    ):
+        from vllm_ascend.ops.fused_moe.moonep_mlp import moonep_experts_forward
+
+        layer = fused_experts_input.layer
+        if layer is None:
+            raise RuntimeError("MoonEP requires fused_experts_input.layer to locate the layer weight heap.")
+        if not get_ascend_config().moonep.graph and getattr(_EXTRA_CTX, "capturing", False):
+            # Eager-only debug mode: refuse capture rather than freeze the
+            # handshake state in a graph.
+            raise RuntimeError(
+                "MoonEP graph capture is disabled (additional_config.moonep.graph=False); "
+                "run with cudagraph_mode=NONE or enable moonep.graph."
+            )
+        if quant_method is not None and fused_experts_input.quant.is_quant:
+            raise NotImplementedError(
+                "MoonEP supports unquantized BF16 only; disable quantization or "
+                "use a different MoE communication method."
+            )
+
+        dispatcher = self.token_dispatcher
+        assert isinstance(dispatcher, TokenDispatcherWithMoonEP)
+
+        before_dispatch_evt = maybe_record_event()
+        # The dispatcher needs the owning layer to resolve its weight heap;
+        # MoECommMethod instances are already shared mutable state containers,
+        # so scoping this to the call matches the existing design.
+        dispatcher._layer = layer
+        try:
+            token_dispatch_input = build_token_dispatch_input(fused_experts_input=fused_experts_input)
+            token_dispatch_output = dispatcher.token_dispatch(token_dispatch_input)
+            meta = token_dispatch_output.combine_metadata
+
+            # Redundant-expert weights must land in the prefetch slots before
+            # GMM1 reads them. On Ascend they are pulled by the MoonEP kernel;
+            # the transfer runs async and is joined on the device below.
+            prefetch_done = meta.layer_state.prefetch(meta.plan)
+            if prefetch_done is not None:
+                prefetch_done.wait()
+
+            before_gmm2_evt = maybe_record_event()
+            mlp_output = moonep_experts_forward(
+                token_dispatch_output.hidden_states,
+                token_dispatch_output.group_list,
+                meta.slot_route_weights,
+                meta.layer_state,
+                fused_experts_input.activation,
+                apply_router_weight_on_input=fused_experts_input.routing.apply_router_weight_on_input,
+            )
+
+            before_combine_evt = maybe_record_event()
+            routed_out = dispatcher.token_combine(mlp_output, meta)
+        finally:
+            dispatcher._layer = None
+
+        return FusedExpertsResult(
+            routed_out=routed_out,
+            before_dispatch_evt=before_dispatch_evt,
+            before_gmm2_evt=before_gmm2_evt,
+            before_combine_evt=before_combine_evt,
+            shared_activation_overlap_start_evt=before_gmm2_evt,
+            group_list_type=token_dispatch_output.group_list_type,
+            expert_tokens=token_dispatch_output.group_list,
         )

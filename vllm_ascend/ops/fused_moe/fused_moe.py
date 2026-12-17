@@ -376,10 +376,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # MoERunner.forward() so _maybe_reduce_final_output does not apply a
         # second TP all-reduce (which would double-count the contributions).
         moe_comm_type = _EXTRA_CTX.moe_comm_type
+        # MoonEP's combine already sums the complete EP slot space (see
+        # ``_routed_output_is_reduced``), so the routed output needs no further
+        # TP all-reduce; keep this predicate in sync with that whitelist.
         return moe_comm_type in {
             MoECommType.ALLTOALL,
             MoECommType.MC2,
             MoECommType.FUSED_MC2,
+            MoECommType.MOONEP,
         } or (moe_comm_type == MoECommType.ALLGATHER and self.moe_config.is_sequence_parallel)
 
     def _get_shared_expert_parallel_mode(self) -> SharedExpertParallelMode:

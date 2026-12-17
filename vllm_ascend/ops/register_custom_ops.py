@@ -154,10 +154,15 @@ def _routed_output_is_reduced(layer_name: str) -> bool:
     runner = get_forward_context().no_compile_layers[layer_name]
     is_sequence_parallel = runner.moe_config.is_sequence_parallel
     comm = _EXTRA_CTX.moe_comm_type
+    # MoonEP's combine already sums every expert of the group (the K-sum runs
+    # over the whole EP slot space), so the per-rank result is the *complete*
+    # MoE output, not a TP-partial sum. A further TP all-reduce would add
+    # ``tp_size`` identical copies — observed as exactly 16× on TP=16.
     return comm in {
         MoECommType.MC2,
         MoECommType.ALLTOALL,
         MoECommType.FUSED_MC2,
+        MoECommType.MOONEP,
     } or (comm == MoECommType.ALLGATHER and is_sequence_parallel)
 
 

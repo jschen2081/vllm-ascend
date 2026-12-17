@@ -310,6 +310,126 @@ class EplbConfig:
 
 
 @config
+class MoonEPConfig:
+    """Configuration Object for ``additional_config["moonep"]``.
+
+    Controls the MoonEP balanced-EP dispatch/combine backend. Requires the
+    ``moonep_ascend`` package (MoonEP-Ascend-Infer) plus an initialized HCCL
+    process group with cann-shmem symmetric heap support.
+
+    Notes:
+      - ``buckets`` is a per-rank token capacity, and only the **last** entry
+        is honored today (the Buffer owns exactly one symmetric heap; a
+        multi-bucket pool is blocked by aclshmem's single-session rule). The
+        list form is kept for API compatibility, and extra entries are only
+        validated. ``None`` (the default) derives the bucket from the batch
+        budget: ``ceil(max_num_batched_tokens / tp_size)`` — vLLM-ascend
+        already splits a batch across the TP group before the MoE layer, so
+        that is the largest per-rank MoE token count a step can reach. An
+        explicit value must cover the same bound, otherwise the first over-
+        budget step raises ``MoonEP static capacity exceeded``.
+      - ``graph=False`` no longer needs ``--enforce-eager``: the platform
+        config turns cudagraph off automatically (MoonEP refuses to be
+        captured), so the server still boots.
+      - EPLB is mutually exclusive with MoonEP (both plan redundant experts).
+    """
+
+    enable: bool = False
+    # Redundant-expert prefetch slots per rank. Inference recommends 3~4;
+    # training requires E // ep_size. The planner needs enough slots to absorb
+    # the worst-case skew (there is no remote-read fallback on Ascend).
+    num_prefetch_slots: int = 4
+    # Ascending per-rank token capacities; only ``buckets[-1]`` sizes the heap.
+    # ``None`` -> derived from ``ceil(max_num_batched_tokens / tp_size)``.
+    buckets: list[int] | None = None
+    planning_aiv: int = 16
+    prefetch_aiv: int = 16
+    dispatch_aiv: int = 32
+    combine_aiv: int = 48
+    # ── overlap switches (default ON = 2026-11-30 A/B baseline) ──
+    # ``prefetch_overlap``: the per-layer weight prefetch is launched from the
+    #   plan-ready / dispatch-not-yet-launched window that ``buffer.dispatch``
+    #   exposes, on a dedicated prefetch stream, so it overlaps the dispatch
+    #   kernel (16 并发 32k/64k: −4.6% / −3.4%). ``slot_rw_overlap``:
+    #   ``dispatch_done.wait()`` is deferred past ``local_counts`` /
+    #   ``slot_route_weights`` so their scatter + EP all-reduce overlap dispatch
+    #   too (−2.2% / −2.7%; combined with the above −6.1% / −5.2%). Set either
+    #   to false for the original serial schedule. Config fields (not env)
+    #   because vLLM rebuilds the worker environment, so ``MOONEP_*`` exported
+    #   before ``vllm serve`` does not reach the MoonEP runtime.
+    prefetch_overlap: bool = True
+    slot_rw_overlap: bool = True
+    # Inference weight layout (number of MoE layers in the model): give every
+    # MoE layer its own home rows in an out-of-heap VMM window (``home_layers``),
+    # drop the fp32 grad heap, and land each layer's shard into that slice once
+    # at load time — the forward then only switches the layer base address. 0
+    # disables it and falls back to the training layout (one shared in-heap
+    # home, per-layer re-upload).
+    num_layers: int = 0
+    # Slot-ring reuse depth P for the per-layer prefetch slots (方案 A).
+    # P > 0 collapses the physical pages of every layer's B prefetch slots into
+    # only 2P rolling blocks (layer L maps to block L % 2P; the local VA layout
+    # is unchanged, so the GMM ``[epn+B]`` single-segment view still holds).
+    # Saves ``(num_layers - 2P) * B * (rowP0 + rowP1)`` of HBM and shrinks the
+    # shmem-registered home window from ``layers*(epn+B)`` to ``layers*epn``
+    # rows. 0 disables (full per-layer slots). Requires ``num_layers > 0``.
+    prefetch_layers: int = 2
+    # Release the original ``w13_weight``/``w2_weight`` parameters once their
+    # shard has been landed in the per-layer home window. Halves the resident
+    # expert-weight footprint at the cost of losing the plain parameters (only
+    # safe because MoonEP's forward reads the home views). Set False only when
+    # something outside MoonEP (e.g. online weight updates) still needs them.
+    release_source_weights: bool = True
+    # Capture MoonEP into acl graph. The status-epoch handshake is device-side
+    # (MoonEP-Ascend-Infer keeps the round in the status slot), so a captured
+    # graph replays the correct round. Set False only to debug eagerly.
+    graph: bool = True
+
+    @model_validator(mode="after")
+    def _validate_config(self):
+        if not self.enable:
+            return self
+        if self.num_prefetch_slots <= 0:
+            raise ValueError(f"moonep.num_prefetch_slots must be positive, got {self.num_prefetch_slots}")
+        if self.prefetch_layers < 0:
+            raise ValueError(f"moonep.prefetch_layers must be >= 0, got {self.prefetch_layers}")
+        if self.prefetch_layers > 0 and self.num_layers <= 0:
+            raise ValueError("moonep.prefetch_layers requires num_layers > 0 (home window)")
+        if self.prefetch_layers > self.num_layers > 0:
+            raise ValueError(
+                f"moonep.prefetch_layers ({self.prefetch_layers}) must be <= num_layers ({self.num_layers})")
+        if self.buckets is not None:
+            if not self.buckets:
+                raise ValueError("moonep.buckets must be None (auto) or a non-empty list")
+            if any(b <= 0 for b in self.buckets):
+                raise ValueError(f"moonep.buckets must be positive, got {self.buckets}")
+            if self.buckets != sorted(self.buckets):
+                raise ValueError(f"moonep.buckets must be ascending, got {self.buckets}")
+            if len(self.buckets) > 4:
+                raise ValueError(f"moonep.buckets supports at most 4 entries, got {len(self.buckets)}")
+        if self.dispatch_aiv <= 0 or self.combine_aiv <= 0:
+            raise ValueError("moonep.dispatch_aiv/combine_aiv must be positive")
+        return self
+
+
+def resolve_moonep_buckets(
+    buckets: list[int] | None,
+    max_num_batched_tokens: int,
+    tp_size: int,
+) -> list[int]:
+    """Return the effective bucket list (auto-derived when ``buckets`` is None).
+
+    The derived bucket is the largest per-rank MoE token count the scheduler
+    can hand to one step: vLLM-ascend slices a batch across the TP group before
+    the MoE layer, so that is ``ceil(max_num_batched_tokens / tp_size)``.
+    """
+    if buckets is not None:
+        return list(buckets)
+    per_rank = -(-int(max_num_batched_tokens) // max(1, int(tp_size)))
+    return [per_rank]
+
+
+@config
 class RejectionSamplerConfig:
     """Configuration for Block Verify and Entropy Verify in Rejection Sampler.
 
@@ -734,6 +854,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    moonep: MoonEPConfig = dataclasses.field(default_factory=MoonEPConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
@@ -1070,6 +1191,52 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
+        # MoonEP balanced EP: resolve the per-rank static capacity from the
+        # batch budget when ``buckets`` is left to auto-derivation. The heap is
+        # sized once at workspace creation, and the largest per-rank MoE batch
+        # a step can hand to it is ceil(max_num_batched_tokens / tp_size) —
+        # vLLM-ascend slices a batch across the TP group before the MoE layer.
+        # Explicit buckets must cover that bound; a smaller heap only fails
+        # later inside ``pad_to_size``. EPLB plans redundant experts too, so
+        # the two are mutually exclusive (the comm-method selector also guards
+        # against stacking them).
+        if self.moonep.enable:
+            if vc.parallel_config.enable_eplb or getattr(
+                vc.parallel_config.eplb_config, "num_redundant_experts", 0
+            ):
+                logger.warning(
+                    "MoonEP is enabled together with EPLB; both plan redundant experts "
+                    "and are mutually exclusive — MoonEP will not be selected."
+                )
+            tp_size = int(vc.parallel_config.tensor_parallel_size)
+            max_num_batched_tokens = int(vc.scheduler_config.max_num_batched_tokens)
+            per_rank_cap = -(-max_num_batched_tokens // max(1, tp_size))
+            auto = self.moonep.buckets is None
+            buckets = resolve_moonep_buckets(self.moonep.buckets, max_num_batched_tokens, tp_size)
+            if buckets[-1] < per_rank_cap:
+                raise ValueError(
+                    f"moonep.buckets[-1]={buckets[-1]} is below the per-rank batch budget "
+                    f"({per_rank_cap} = ceil(max_num_batched_tokens={max_num_batched_tokens} / "
+                    f"tp_size={tp_size}); MoonEP's static heap would overflow on the first "
+                    "full-size prefill chunk. Raise the bucket (or lower --max-num-batched-tokens), "
+                    "or omit `buckets` to auto-derive it."
+                )
+            self.moonep.buckets = buckets
+            if auto:
+                logger.info(
+                    "MoonEP buckets auto-derived: capacity S=%d tokens/rank "
+                    "(max_num_batched_tokens=%d, tp=%d).",
+                    buckets[-1],
+                    max_num_batched_tokens,
+                    tp_size,
+                )
+            if len(buckets) > 1:
+                logger.warning(
+                    "MoonEP currently owns a single symmetric heap and only honors the last "
+                    "bucket entry; %s is used, the rest are ignored.",
+                    buckets[-1],
+                )
+
         if is_breakable_cudagraph_enabled(vc.compilation_config):
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.

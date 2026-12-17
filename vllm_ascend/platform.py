@@ -822,6 +822,11 @@ class NPUPlatform(Platform):
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
 
+        # 5b.Keep MoonEP's graph mode consistent (moonep.graph=False -> eager)
+        # and mirror the resolved buckets; runs before the compilation helpers
+        # below so they see the final cudagraph mode.
+        _apply_moonep_config_policy(vllm_config, ascend_config)
+
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
 
@@ -1533,6 +1538,47 @@ def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
                 "prefill-to-decode KV transfer would silently never happen. "
                 "Use kv_role='kv_producer' on prefill engines and "
                 "kv_role='kv_consumer' on decode engines."
+            )
+
+
+def _apply_moonep_config_policy(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Keep the MoonEP graph mode consistent and mirror resolved buckets.
+
+    MoonEP's handshake state (status epoch / planning round) lives in device
+    memory, so an acl graph replays the correct round; ``moonep.graph=False``
+    is an eager-only debug mode and must not be captured. Instead of requiring
+    ``--enforce-eager`` on the command line, turn the cudagraph mode off here
+    — the same effect, scoped to MoonEP.
+
+    ``moonep.buckets`` has already been resolved in
+    ``AscendConfig.derive_and_validate``; mirror the effective list into
+    ``additional_config`` so workers that rebuild the config see the same
+    value.
+    """
+    from vllm.config import CompilationMode
+    from vllm.config.compilation import CUDAGraphMode
+
+    moonep = ascend_config.moonep
+    if not moonep.enable:
+        return
+
+    additional_config = vllm_config.additional_config
+    if isinstance(additional_config, dict) and isinstance(additional_config.get("moonep"), dict):
+        additional_config["moonep"]["buckets"] = list(moonep.buckets) if moonep.buckets else None
+
+    if not moonep.graph:
+        compilation_config = vllm_config.compilation_config
+        already_eager = (
+            vllm_config.model_config.enforce_eager
+            and compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        )
+        if not already_eager:
+            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            compilation_config.mode = CompilationMode.NONE
+            vllm_config.model_config.enforce_eager = True
+            logger.info(
+                "MoonEP graph capture is disabled (additional_config.moonep.graph=False); "
+                "forcing eager execution (cudagraph_mode=NONE) — --enforce-eager is not needed."
             )
 
 

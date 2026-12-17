@@ -29,6 +29,10 @@ class MoECommType(Enum):
     MC2 = 1
     ALLTOALL = 2
     FUSED_MC2 = 3
+    # MoonEP balanced EP: static per-rank slot count + dynamic redundant
+    # experts. Opt-in via additional_config.moonep; intended for large
+    # prefill batches where ALLTOALL latency is set by the hottest rank.
+    MOONEP = 4
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
@@ -407,6 +411,45 @@ _MOE_COMM_SELECTORS = {
 }
 
 
+def _moonep_selected(
+    vllm_config: VllmConfig,
+    num_tokens: int | None,
+    mc2_tokens_capacity: int,
+    is_draft_model: bool,
+) -> bool:
+    """Whether MoonEP should handle this step.
+
+    MoonEP is opt-in (``additional_config.moonep.enable``) and only competes
+    above the MC2 capacity: decode-sized steps keep using MC2, while large
+    prefills use MoonEP's static per-rank slot count to avoid ALLTOALL's
+    hottest-rank tail latency.
+
+    EPLB is rejected here as a second line of defense — both mechanisms plan
+    redundant experts and must not be stacked. The inference layout
+    (``moonep.num_layers > 0``) takes every step because it owns the expert
+    parameters; the training layout keeps competing above MC2 capacity.
+    """
+    if is_draft_model:
+        return False
+    cfg = get_ascend_config()
+    if not cfg.moonep.enable:
+        return False
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.enable_eplb or getattr(
+        parallel_config.eplb_config, "num_redundant_experts", 0
+    ):
+        return False
+    # The inference layout (moonep.num_layers > 0) owns the expert weights: they
+    # live in (or are bound to) the per-layer home window, so the generic
+    # MC2/alltoall expert path has no usable w13/w2 parameters. Every step —
+    # decode included — must go through MoonEP.
+    if int(getattr(cfg.moonep, "num_layers", 0)) > 0:
+        return not is_draft_model
+    if num_tokens is None or num_tokens <= mc2_tokens_capacity:
+        return False
+    return True
+
+
 def select_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -439,6 +482,8 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
+    elif _moonep_selected(vllm_config, num_tokens, mc2_tokens_capacity, is_draft_model):
+        moe_comm_type = MoECommType.MOONEP
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

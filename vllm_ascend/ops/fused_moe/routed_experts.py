@@ -99,7 +99,39 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     def supports_fused_activation(self, activation) -> bool:
         return False
 
+    def create_weights(self, *args, **kwargs):
+        """Create the expert parameters, then bind them to the MoonEP home.
+
+        ``AscendRoutedExperts`` normally installs this method *after* upstream
+        created the weights, so the real binding happens in its ``__init__``;
+        this hook covers paths that install the method first (custom model
+        loaders). Either way the parameters end up backed by the per-layer home
+        slice, so the loader writes straight into the home window.
+        """
+        super().create_weights(*args, **kwargs)
+        if not get_ascend_config().moonep.enable:
+            return
+        layer = args[0] if args else kwargs.get("layer")
+        if layer is None:
+            raise RuntimeError("MoonEP weight binding needs the FusedMoE layer")
+        from vllm_ascend.ops.fused_moe.moonep_runtime import moonep_bind_home_weights
+
+        moe_config = getattr(self, "moe", None) or getattr(layer, "moe_config", None)
+        moonep_bind_home_weights(layer, moe_config)
+
     def process_weights_after_loading(self, layer):
+        # MoonEP inference: the home window stores the shard in the
+        #   parameter's native [N, K] layout (upstream create_weights already
+        #   builds w13 as [epn, 2Hp, H]), so landing is a straight copy and the
+        #   transpose below is skipped. The forward hands grouped GEMM the
+        #   transposed [K, N] strided view instead.
+        if get_ascend_config().moonep.enable:
+            from vllm_ascend.ops.fused_moe.moonep_runtime import moonep_land_weights
+
+            moe_config = getattr(self, "moe", None) or getattr(layer, "moe_config", None)
+            if moonep_land_weights(layer, moe_config):
+                return
+
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
 
         # Keep expert-aware loaders attached for later online weight updates.
@@ -412,6 +444,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             # Preserve the pre-refactor BF16 lifecycle: let upstream create
             # weights first, then install the Ascend execution method.
             self._replace_quant_method(AscendUnquantizedFusedMoEMethod(self.moe_config))
+            # MoonEP inference: upstream has created the parameters by now,
+            #   so point their storage at this layer's home slice before the
+            #   checkpoint is loaded — the loader then writes into the home
+            #   window directly (one resident copy of the shard).
+            if get_ascend_config().moonep.enable:
+                from vllm_ascend.ops.fused_moe.moonep_runtime import moonep_bind_home_weights
+
+                moonep_bind_home_weights(self, self.moe_config)
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
