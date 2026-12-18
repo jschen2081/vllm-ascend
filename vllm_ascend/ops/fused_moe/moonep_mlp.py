@@ -69,12 +69,42 @@ def _grouped_gemm(
     return ops.npu_gmm_moep([x], [w], None, group_list, 0, 1, out)
 
 
+def _grouped_gemm_quant(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    per_token_scale: torch.Tensor,
+    group_list: torch.Tensor,
+    ops,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """W8A8 grouped GEMM: int8 x/weight + bf16 per-channel scale + fp32 per-token scale.
+
+    ``aclnnGroupedMatmulV5`` takes ``scale`` (weight scale [rows, N] bf16) and
+    ``perTokenScale`` (fp32 [M]) in its 4th / 8th slots; output is bf16
+    (dequantised inside aclnn).  ``npu_gmm_moep`` passes strided views straight
+    through (MoonEP's weight heap is a from_blob view, not an NPUStorageImpl).
+    """
+    return ops.npu_gmm_moep(
+        [x],
+        [w],
+        None,
+        group_list,
+        0,
+        1,
+        out,
+        scale=scale,
+        per_token_scale=per_token_scale,
+    )
+
+
 def moonep_experts_forward(
     hidden_nvsh: torch.Tensor,
     local_counts: torch.Tensor,
     slot_route_weights: torch.Tensor,
     state: MoonEPLayerState,
     activation: MoEActivation | str,
+    act_scale: torch.Tensor | None = None,
     apply_router_weight_on_input: bool = False,
 ) -> torch.Tensor:
     """Run the MoonEP expert FFN.
@@ -103,6 +133,50 @@ def moonep_experts_forward(
         raise NotImplementedError(f"MoonEP experts support SILU only, got {activation}")
 
     ops = state.runtime.ops
+    if state.runtime.inference_mode and state.quant_kind == "w8a8":
+        # ★ 2026-12-17 W8A8_DYNAMIC: weight int8 (per-channel bf16 scale) +
+        #   activation int8 per-token (bf16 data-face output of GMM).
+        Hp = state.runtime.Hp
+        NvS = hidden_nvsh.shape[0]
+        w13 = state.weight_2proj_view(0).transpose(1, 2)  # int8 [epn+B, H, 2Hp]
+        w2 = state.weight_2proj_view(1).transpose(1, 2)   # int8 [epn+B, Hp, H]
+        s13 = state.weight_scale_view(0)                  # bf16 [epn+B, 2Hp]
+        s2 = state.weight_scale_view(1)                   # bf16 [epn+B, H]
+        x1 = hidden_nvsh
+        if act_scale is None:
+            # act_int8=False (bf16 数据面): dispatch 快照是 bf16, GMM1 前就地
+            # 动态量化 (与标准 all2all 路径同算子/同点)。
+            x1, act_scale = torch_npu.npu_dynamic_quant(hidden_nvsh, dst_type=torch.int8)
+        gu = _grouped_gemm_quant(
+            x1,
+            w13,
+            s13,
+            act_scale,
+            local_counts,
+            ops,
+            out=state.runtime.scratch((NvS, 2 * Hp), torch.bfloat16),
+        )
+        gate = gu[:, :Hp]
+        up = gu[:, Hp:]
+        act = torch.nn.functional.silu(gate)
+        act.mul_(up)
+        del gate, up, gu
+        # route weight fold before GMM2 (MoonEP contract: combine is weightless K-sum)
+        if not apply_router_weight_on_input:
+            act.mul_(slot_route_weights.to(act.dtype).unsqueeze(-1))
+        act_q, act_scale2 = torch_npu.npu_dynamic_quant(act, dst_type=torch.int8)
+        out = _grouped_gemm_quant(
+            act_q,
+            w2,
+            s2,
+            act_scale2,
+            local_counts,
+            ops,
+            out=state.runtime.scratch((NvS, state.runtime.H), torch.bfloat16),
+        )
+        del act, act_q, act_scale2
+        return out
+
     if state.runtime.inference_mode:
         # Two grouped GEMMs: the home window stores w13 exactly like the vLLM
         # parameter ([N, K]: [2Hp, H] rows), so one GEMM over its transpose

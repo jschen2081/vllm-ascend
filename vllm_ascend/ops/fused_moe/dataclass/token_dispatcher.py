@@ -85,7 +85,9 @@ class MoEMoonEPCombineMetadata:
     # ★ 本次运行的每 rank token 数 (NvS_run 口径; 堆仍是 capacity)。combine 按它
     #   解码 dst / 分配输出, 缺省由快照行数推出。
     s_run: int = 0
-
+    # ★ 2026-12-17 W8A8: int8 dispatch 返回的 per-slot 激活 scale (fp32 [NvS_run])
+    #   — GMM1 perTokenScale 用; bf16 数据面/bf16 层为 None.
+    act_scale: torch.Tensor | None = None
 
 @dataclass(frozen=True, slots=True)
 class MoETokenDispatchInput:

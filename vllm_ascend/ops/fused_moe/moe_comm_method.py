@@ -764,10 +764,12 @@ class MoonEPCommImpl(MoECommMethod):
                 "run with cudagraph_mode=NONE or enable moonep.graph."
             )
         if quant_method is not None and fused_experts_input.quant.is_quant:
-            raise NotImplementedError(
-                "MoonEP supports unquantized BF16 only; disable quantization or "
-                "use a different MoE communication method."
-            )
+            scheme_name = type(quant_method).__name__
+            if scheme_name != "AscendW8A8DynamicFusedMoEMethod":
+                raise NotImplementedError(
+                    f"MoonEP supports unquantized BF16 or W8A8_DYNAMIC only, got {scheme_name}; "
+                    "use a different MoE communication method."
+                )
 
         dispatcher = self.token_dispatcher
         assert isinstance(dispatcher, TokenDispatcherWithMoonEP)
@@ -796,11 +798,24 @@ class MoonEPCommImpl(MoECommMethod):
                 meta.slot_route_weights,
                 meta.layer_state,
                 fused_experts_input.activation,
+                act_scale=meta.act_scale,
                 apply_router_weight_on_input=fused_experts_input.routing.apply_router_weight_on_input,
             )
 
             before_combine_evt = maybe_record_event()
-            routed_out = dispatcher.token_combine(mlp_output, meta)
+            # ★ 2026-12-17 W8A8: combine 数据面 int8 — GMM2 输出 (bf16) 再
+            #   动态量化后上数据面, K-sum 端按 per-token scale 解回 fp32 累加。
+            combine_int8 = (
+                getattr(meta.layer_state, "quant_kind", "bf16") == "w8a8"
+                and getattr(meta.layer_state.runtime, "combine_int8", True)
+            )
+            if combine_int8:
+                import torch_npu as _torch_npu
+
+                out_q, out_scale = _torch_npu.npu_dynamic_quant(mlp_output, dst_type=torch.int8)
+                routed_out = dispatcher.token_combine(out_q, meta, hidden_scale=out_scale)
+            else:
+                routed_out = dispatcher.token_combine(mlp_output, meta)
         finally:
             dispatcher._layer = None
 

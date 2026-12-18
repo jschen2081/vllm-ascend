@@ -850,13 +850,18 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         hidden_states = token_dispatch_input.hidden_states
         if hidden_states.dtype != torch.bfloat16:
             raise NotImplementedError(
-                f"MoonEP supports BF16 activations only, got {hidden_states.dtype}. "
-                "Disable quantization for additional_config.moonep."
+                f"MoonEP expects bf16 token inputs (quantization happens inside "
+                f"the dispatcher), got {hidden_states.dtype}."
             )
-        if token_dispatch_input.quant.is_quant:
-            raise NotImplementedError("MoonEP does not support quantized dispatch yet.")
 
         rt = self.runtime
+        state = rt.layer_state(self._layer)
+        quant_kind = getattr(state, "quant_kind", "bf16")
+        if token_dispatch_input.quant.is_quant and quant_kind != "w8a8":
+            raise NotImplementedError(
+                "MoonEP supports quantized MoE layers only for W8A8_DYNAMIC, "
+                f"got layer quant_kind={quant_kind}"
+            )
         state = rt.layer_state(self._layer)
         # Every layer shares one Buffer. In inference mode each layer owns a
         # home slice and this uploads once (then no-ops); otherwise the heap
@@ -904,6 +909,15 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         topk_ids = rt.pad_to_size(topk_ids, s_run)
         topk_weights = rt.pad_to_size(topk_weights, s_run)
 
+        # ★ 2026-12-17 W8A8: int8 数据面 — dispatch 前先按 token 动态量化;
+        #   npy_dynamic_quant 逐行独立 ⇒ 与「dispatch 后按槽位量化」结果一致。
+        #   act_int8=False 时走 bf16 数据面 (a moonep_mlp GMM1 前再量化).
+        dispatch_input = hidden_states
+        act_scale_sk = None
+        if quant_kind == "w8a8" and getattr(rt, "act_int8", True):
+            dispatch_input, act_scale_sk = torch_npu.npu_dynamic_quant(
+                hidden_states, dst_type=torch.int8)
+
         # Fixed-length [E] device scatter-add instead of ``torch.bincount``:
         # bincount goes through a host scalar round-trip on NPU
         # (LocalScalarDenseNpu), which fails during acl-graph capture. This
@@ -911,8 +925,9 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         _ids = topk_ids.reshape(-1).to(torch.int64)
         tokens_per_expert = torch.zeros(rt.E, dtype=torch.int32, device=_ids.device)
         tokens_per_expert.scatter_add_(0, _ids, torch.ones_like(_ids, dtype=torch.int32))
-        hidden_nvsh, route_weights_nvs, cu_seqlens, plan, dispatch_done = state.dispatch(
-            hidden_states, topk_weights, topk_ids, tokens_per_expert
+        hidden_nvsh, route_weights_nvs, cu_seqlens, plan, dispatch_done, act_scale_nvs = state.dispatch(
+            dispatch_input, topk_weights, topk_ids, tokens_per_expert,
+            act_scale=act_scale_sk,
         )
         # Optional (MOONEP_REMOTE_STATS=1, off by default): device-side max of
         # the per-destination remote-expert count, to check it stays <= B.
@@ -946,6 +961,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
                 s_run=s_run,
                 num_tokens=num_tokens,
                 layer_state=state,
+                act_scale=act_scale_nvs if act_scale_sk is not None else None,
             ),
         )
 
@@ -954,12 +970,14 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[MoEMoonEPCombineMetadata]):
         hidden_states: torch.Tensor,
         combine_metadata: MoEMoonEPCombineMetadata,
         bias: torch.Tensor | None = None,
+        hidden_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if bias is not None:
             raise NotImplementedError("MoonEP combine does not support a bias term.")
         meta = combine_metadata
         output, combine_done = meta.layer_state.combine(
-            meta.plan, hidden_states, meta.num_tokens, s_run=getattr(meta, "s_run", 0)
+            meta.plan, hidden_states, meta.num_tokens, s_run=getattr(meta, "s_run", 0),
+            hidden_scale=hidden_scale,
         )
         combine_done.wait()
         return output.reshape(meta.num_tokens, output.shape[-1])

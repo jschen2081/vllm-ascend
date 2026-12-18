@@ -47,7 +47,12 @@ from vllm.logger import logger
 
 from vllm.distributed.parallel_state import get_ep_group
 
-from vllm_ascend.ascend_config import get_ascend_config, resolve_moonep_buckets
+from vllm_ascend.ascend_config import (
+    get_ascend_config,
+    resolve_moonep_buckets,
+    resolve_moonep_layer_dtypes,
+    resolve_moonep_num_layers,
+)
 
 _MOONEP_MODULE: Any = None
 _MOONEP_IMPORT_ERROR: BaseException | None = None
@@ -121,11 +126,19 @@ class MoonEPLayerState:
         # turns uploading into.
         self.buffer = runtime.shared_buffer()
         self.layer_index = layer_index
+        # ★ 2026-12-17 W8A8: 本层权重/数据面 dtype (bf16 / w8a8) — 由 runtime
+        #   layer_dtypes 表解析; 与 _layers 插入序 (= 模型 MoE 层顺序) 对齐。
+        self.quant_kind = (
+            runtime.layer_dtypes[layer_index]
+            if runtime.inference_mode and 0 <= layer_index < len(runtime.layer_dtypes)
+            else "bf16"
+        )
         self._uploaded = False
         # Weight views are resolved lazily: create_workspace happens inside the
         # Buffer's first dispatch/combine, not in its constructor.
         self._weight_full_views: list[torch.Tensor | None] | None = None
         self._proj_views: dict[tuple[int, int], torch.Tensor] = {}
+        self._scale_views: dict[tuple[int, int], torch.Tensor] = {}
         # ``prefetch_overlap``: the plan's prefetch was already launched
         # on the prefetch stream from inside ``buffer.dispatch`` (see
         # ``MoonEPLayerState.dispatch``); ``prefetch()`` consumes this plan
@@ -157,6 +170,24 @@ class MoonEPLayerState:
         if view is None:
             view = self.buffer.weight_2proj_view(projection, slot, self._heap_layer(rt))
             self._proj_views[key] = view
+        return view
+
+    def weight_scale_view(self, projection: int, slot: int = 2) -> torch.Tensor:
+        """★ 2026-12-17 W8A8: 本层权重 scale 视图 [rows, N] bf16 (per-output-channel).
+
+        projection 0: N = 2Hp; 1: N = H。slot 0 = home 行 / 2 = 整段 (home +
+        prefetch 槽)。仅 w8a8 层存在; bf16 层调用报错。
+        """
+        rt = self.runtime
+        if self.quant_kind != "w8a8":
+            raise RuntimeError(
+                f"weight_scale_view requires a w8a8 layer, layer {self.layer_index} is {self.quant_kind}"
+            )
+        key = (projection, slot)
+        view = self._scale_views.get(key)
+        if view is None:
+            view = self.buffer.weight_scale_view(projection, slot, self._heap_layer(rt))
+            self._scale_views[key] = view
         return view
 
     def weight_full_view(self, group: int) -> torch.Tensor:
@@ -281,6 +312,53 @@ class MoonEPLayerState:
         epn, H, Hp = rt.epn, rt.H, rt.Hp
         lo, hi = rt.ep_rank * epn, (rt.ep_rank + 1) * epn
 
+        if self.quant_kind == "w8a8":
+            w13 = getattr(layer, "w13_weight", None)
+            w2 = getattr(layer, "w2_weight", None)
+            if w13 is None or w2 is None:
+                raise RuntimeError(
+                    "MoonEP requires layer.w13_weight and layer.w2_weight; "
+                    f"got w13={type(w13)}, w2={type(w2)}"
+                )
+            if isinstance(w13, (list, tuple)) or isinstance(w2, (list, tuple)):
+                raise NotImplementedError(
+                    "MoonEP does not support per-expert weight lists (dynamic EPLB layout) yet.")
+            if tuple(w13.shape) == (rt.E, 2 * Hp, H) and tuple(w2.shape) == (rt.E, H, Hp):
+                w13, w2 = w13[lo:hi], w2[lo:hi]
+            if tuple(w13.shape) != (epn, 2 * Hp, H) or tuple(w2.shape) != (epn, H, Hp):
+                raise RuntimeError(
+                    "MoonEP W8A8 inference landing expects the parameters in their native "
+                    f"[N, K] layout: w13 [{epn}, {2 * Hp}, {H}] int8 (or [{rt.E}, ...]) and "
+                    f"w2 [{epn}, {H}, {Hp}] int8; got w13={tuple(w13.shape)} ({w13.dtype}), "
+                    f"w2={tuple(w2.shape)} ({w2.dtype}). If the ascend transpose / NZ cast "
+                    "in process_weights_after_loading already ran, MoonEP's landing hook is out of order."
+                )
+            self.weight_2proj_view(0, 0).copy_(w13)
+            self.weight_2proj_view(1, 0).copy_(w2)
+            for sname, proj in (("w13_weight_scale", 0), ("w2_weight_scale", 1)):
+                src = getattr(layer, sname, None)
+                if src is None:
+                    continue
+                if tuple(src.shape)[0] == rt.E:
+                    src = src[lo:hi]
+                nper = (2 * Hp) if proj == 0 else H
+                if int(src.numel()) == epn * nper:
+                    self.weight_scale_view(proj, 0).copy_(src.reshape(epn, nper))
+                else:
+                    raise RuntimeError(
+                        f"MoonEP W8A8 scale param {sname} shape {tuple(src.shape)} does not "
+                        f"match epn={epn} x {nper}"
+                    )
+            self._uploaded = True
+            rt.weight_owner = id(layer)
+            if rt.release_source_weights:
+                self._release_source_weights(layer)
+            logger.info(
+                "MoonEP layer W8A8 weights landed (rank %d, layer %d, experts %d..%d, H=%d, Hp=%d)",
+                rt.ep_rank, self.layer_index, lo, hi - 1, H, Hp,
+            )
+            return
+
         w13 = getattr(layer, "w13_weight", None)
         w2 = getattr(layer, "w2_weight", None)
         if w13 is None or w2 is None:
@@ -323,33 +401,55 @@ class MoonEPLayerState:
     def bind_parameter_views(self, layer: torch.nn.Module) -> bool:
         """Point the layer's expert parameters at the home slice (no copy).
 
+        bf16 layers: w13_weight / w2_weight only.
+        w8a8 layers: w13_weight / w2_weight (int8) + w13_weight_scale /
+        w2_weight_scale (bf16, bound to the scale-arena home rows).  weight_offset
+        is unused by MoonEP's grouped GEMM and is released at post-load.
+
         ``param.data = home_view`` keeps the ``Parameter`` object (and its
         ``weight_loader`` attribute) while its storage becomes the home rows, so
         the weight loader writes straight into the home window. Returns False
-        when the parameter shape is not the per-rank native ``[N, K]`` shard (a
-        full ``[E, ...]`` table cannot be bound); the caller then falls back to
-        the post-load landing copy.
+        when the parameter shape/dtype is not the per-rank native shard (a full
+        ``[E, ...]`` table cannot be bound); the caller then falls back to the
+        post-load landing copy.
         """
         rt = self.runtime
         if not rt.inference_mode:
             return False
-        # Check every parameter first: a half-bound layer would be worse than
-        # none (the fallback copy below assumes the plain parameters).
+        if self.quant_kind == "w8a8":
+            specs = (
+                ("w13_weight", 0, "weight"),
+                ("w2_weight", 1, "weight"),
+                ("w13_weight_scale", 0, "scale"),
+                ("w2_weight_scale", 1, "scale"),
+            )
+        else:
+            specs = (
+                ("w13_weight", 0, "weight"),
+                ("w2_weight", 1, "weight"),
+            )
         targets = []
-        for name, proj in (("w13_weight", 0), ("w2_weight", 1)):
+        for name, proj, kind in specs:
             param = getattr(layer, name, None)
             if param is None:
                 continue
-            view = self.weight_2proj_view(proj, 0)  # [epn, H, 2Hp] / [epn, Hp, H]
+            if kind == "weight":
+                view = self.weight_2proj_view(proj, 0)
+            else:
+                view = self.weight_scale_view(proj, 0)
+                if tuple(view.shape) != tuple(param.shape) and int(view.numel()) == int(param.numel()):
+                    view = view.view(*param.shape)
             if tuple(param.shape) != tuple(view.shape) or param.dtype != view.dtype:
                 logger.warning(
-                    "MoonEP cannot bind %s (shape %s, dtype %s) to the home view "
-                    "(shape %s, dtype %s)",
+                    "MoonEP cannot bind %s (shape %s, dtype %s) to its home/scale "
+                    "view (shape %s, dtype %s) on %s layer %d",
                     name,
                     tuple(param.shape),
                     param.dtype,
                     tuple(view.shape),
                     view.dtype,
+                    self.quant_kind,
+                    self.layer_index,
                 )
                 targets = []
                 break
@@ -359,14 +459,14 @@ class MoonEPLayerState:
             with torch.no_grad():
                 for param, view in targets:
                     param.data = view
-        if bound:
             self._uploaded = True
             rt.weight_owner = id(layer)
             logger.info(
-                "MoonEP layer weights bound to home (rank %d, layer %d, "
+                "MoonEP layer weights bound to home (rank %d, layer %d, kind %s, "
                 "experts %d..%d, H=%d, Hp=%d)",
                 rt.ep_rank,
                 self.layer_index,
+                self.quant_kind,
                 rt.ep_rank * rt.epn,
                 (rt.ep_rank + 1) * rt.epn - 1,
                 rt.H,
@@ -374,10 +474,11 @@ class MoonEPLayerState:
             )
         else:
             logger.warning(
-                "MoonEP could not bind layer %d weights to home (params must be "
-                "the per-rank [K, N] shard); falling back to a post-load landing "
-                "copy, which roughly doubles the expert-weight footprint",
+                "MoonEP could not bind layer %d (%s) weights to home; falling back "
+                "to a post-load landing copy, which roughly doubles the expert-weight "
+                "footprint",
                 self.layer_index,
+                self.quant_kind,
             )
         return bound
 
@@ -398,7 +499,17 @@ class MoonEPLayerState:
         rt = self.runtime
         if not rt.inference_mode:
             return
-        for name in ("w13_weight", "w2_weight"):
+        names = ("w13_weight", "w2_weight")
+        if self.quant_kind == "w8a8":
+            # ★ 2026-12-17 W8A8: scale 已绑/已落 home 后源参数不再需要;
+            #   weight_offset 在 MoonEP GEMM 中不使用, 一并释放。
+            names = names + (
+                "w13_weight_scale",
+                "w2_weight_scale",
+                "w13_weight_offset",
+                "w2_weight_offset",
+            )
+        for name in names:
             param = getattr(layer, name, None)
             if param is None:
                 continue
@@ -430,6 +541,7 @@ class MoonEPLayerState:
         tokens_per_expert: torch.Tensor,
         async_finish: bool = True,
         prefetch_hook=None,
+        act_scale: torch.Tensor | None = None,
     ):
         """Dispatch this rank's tokens.
 
@@ -475,12 +587,21 @@ class MoonEPLayerState:
             tokens_per_expert,
             async_finish=async_finish,
             prefetch_hook=hook,
+            act_scale=act_scale,
         )
+        # ★ 2026-12-17 W8A8: 统一返 6-tuple (..., done, scale_out);
+        #   bf16 数据面 / 训练布局 scale_out = None。
+        if act_scale is not None:
+            if async_finish:
+                hidden_nvsh, route_weights_nvs, cu_seqlens, plan, scale_out, done = result
+                return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done, scale_out
+            hidden_nvsh, route_weights_nvs, cu_seqlens, plan, scale_out = result
+            return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, None, scale_out
         if async_finish:
             hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done = result
-            return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done
+            return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done, None
         hidden_nvsh, route_weights_nvs, cu_seqlens, plan = result
-        return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, None
+        return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, None, None
 
     def prefetch(self, plan, async_finish: bool = True, stream=None):
         rt = self.runtime
@@ -497,15 +618,19 @@ class MoonEPLayerState:
             plan, async_finish=async_finish, layer=layer, stream=stream)
 
     def combine(self, plan, hidden_nvsh: torch.Tensor, num_tokens: int,
-                async_finish: bool = True, s_run: int = 0):
+                async_finish: bool = True, s_run: int = 0,
+        hidden_scale: torch.Tensor | None = None):
         """K-sum the expert outputs back to ``[s_run, H]`` then cut to ``num_tokens``."""
         s_run = int(s_run) if s_run else int(hidden_nvsh.shape[0]) // self.runtime.K
         if async_finish:
             out, _, _, done = self.buffer.combine(
-                plan=plan, hidden_nvsh=hidden_nvsh, async_finish=True, s_run=s_run
+                plan=plan, hidden_nvsh=hidden_nvsh, async_finish=True, s_run=s_run,
+                hidden_scale=hidden_scale,
             )
             return out[:num_tokens], done
-        out, _, _ = self.buffer.combine(plan=plan, hidden_nvsh=hidden_nvsh, s_run=s_run)
+        out, _, _ = self.buffer.combine(
+            plan=plan, hidden_nvsh=hidden_nvsh, s_run=s_run, hidden_scale=hidden_scale
+        )
         return out[:num_tokens], None
 
     def slot_route_weights(self, plan, route_weights_nvs: torch.Tensor, n_rows: int,
@@ -585,6 +710,34 @@ class MoonEPRuntime:
 
     _instance: "MoonEPRuntime | None" = None
 
+    @staticmethod
+    def _resolve_layer_dtypes(cfg, num_layers: int) -> list[str]:
+        """Resolve per-MoE-layer weight dtype list ("bf16" | "w8a8").
+
+        Priority: explicit ``moonep.layer_dtypes`` (list from additional_config)
+        > derived from the model's backbone MoE layer plan + ModelSlim
+        ``quant_description`` > all-bf16 when no VllmConfig is available.
+        MoonEP supports only W8A8_DYNAMIC for quantized MoE layers; other
+        quant types raise NotImplementedError.
+        """
+        explicit = getattr(cfg, "layer_dtypes", None)
+        if explicit is not None:
+            dtypes = [str(d) for d in explicit]
+            if len(dtypes) != num_layers:
+                raise ValueError(
+                    f"moonep.layer_dtypes len {len(dtypes)} != num_layers {num_layers}")
+            return dtypes
+
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+
+            vllm_config = get_current_vllm_config_or_none()
+        except BaseException:
+            vllm_config = None
+        if vllm_config is None:
+            return ["bf16"] * num_layers
+        return resolve_moonep_layer_dtypes(vllm_config, num_layers)
+
     @classmethod
     def get(cls, moe_config) -> "MoonEPRuntime":
         if cls._instance is None:
@@ -640,9 +793,24 @@ class MoonEPRuntime:
         )
 
         # Inference layout: one home slice per MoE layer, no fp32 grad heap.
-        # ``num_layers=0`` keeps the training layout (single shared home,
-        # per-layer re-upload) — required when EPLB mutates expert placement.
-        self.num_layers = int(getattr(cfg, "num_layers", 0))
+        # ``num_layers=None`` auto-derives the backbone MoE layer count from the
+        # model config; ``num_layers=0`` keeps the training layout (single shared
+        # home, per-layer re-upload) — required when EPLB mutates expert placement.
+        raw_num_layers = getattr(cfg, "num_layers", None)
+        if raw_num_layers is None:
+            from vllm.config import get_current_vllm_config_or_none
+
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is None:
+                raise ValueError(
+                    "moonep.num_layers is None (auto) but no VllmConfig is available to "
+                    "derive the model's MoE layer count; set "
+                    "additional_config.moonep.num_layers explicitly."
+                )
+            num_layers = resolve_moonep_num_layers(vllm_config)
+        else:
+            num_layers = int(raw_num_layers)
+        self.num_layers = num_layers
         self.inference_mode = self.num_layers > 0
         # 方案 A: slot 环形复用深度 P (只在推理 home 窗口布局下生效)。
         self.prefetch_layers = int(getattr(cfg, "prefetch_layers", 2)) if self.inference_mode else 0
@@ -674,6 +842,20 @@ class MoonEPRuntime:
         self.release_source_weights = bool(
             getattr(cfg, "release_source_weights", False)
         ) and self.inference_mode
+
+        # ★ 2026-12-17 W8A8: 每层权重 dtype 表 (bf16/w8a8) + 数据面开关
+        self.act_int8 = bool(getattr(cfg, "act_int8", True))
+        self.combine_int8 = bool(getattr(cfg, "combine_int8", True))
+        if self.inference_mode:
+            self.layer_dtypes = self._resolve_layer_dtypes(cfg, self.num_layers)
+            logger.info(
+                "MoonEP layer dtypes (rank %d, %d layers): %s  act_int8=%s combine_int8=%s",
+                self.ep_rank, self.num_layers,
+                "".join("W" if d == "w8a8" else "B" for d in self.layer_dtypes),
+                self.act_int8, self.combine_int8,
+            )
+        else:
+            self.layer_dtypes = ["bf16"] * self.num_layers
 
         # ── cross-layer scratch (inference only) ───────────────────────
         # MoE layers run one after another, so a single block per shape/dtype
@@ -799,6 +981,11 @@ class MoonEPRuntime:
             # ``__init__``). Training keeps the default (fresh block, caller
             # owns its lifetime).
             reuse_scratch=self._scratch_on,
+            # ★ 2026-12-17 W8A8: per-layer 权重 dtype (0=bf16, 1=int8)
+            layer_weight_dtypes=(
+                [0 if d == "bf16" else 1 for d in self.layer_dtypes]
+                if self.inference_mode else None
+            ),
         )
         logger.info(
             "MoonEP Buffer created (rank %d/%d, S=%d, H=%d, Hp=%d, K=%d, E=%d, B=%d, "
@@ -876,7 +1063,7 @@ class MoonEPRuntime:
         return buf
 
 
-def moonep_land_weights(layer: torch.nn.Module, moe_config) -> bool:
+def moonep_land_weights(layer: torch.nn.Module, moe_config, quant_scheme=None) -> bool:
     """Land a MoE layer's expert shard into its MoonEP home slice.
 
     Called from ``process_weights_after_loading`` so the shard is resident in
@@ -888,7 +1075,7 @@ def moonep_land_weights(layer: torch.nn.Module, moe_config) -> bool:
     caller then keeps vllm-ascend's normal weight layout.
     """
     cfg = get_ascend_config().moonep
-    if not cfg.enable or int(getattr(cfg, "num_layers", 0)) <= 0:
+    if not cfg.enable or int(getattr(cfg, "num_layers", None) or 0) <= 0:
         return False
     if not moonep_available():
         raise RuntimeError(
@@ -900,6 +1087,12 @@ def moonep_land_weights(layer: torch.nn.Module, moe_config) -> bool:
         raise RuntimeError(
             "MoonEP inference landing needs the layer's FusedMoEConfig"
         )
+    if quant_scheme is not None:
+        _sch = type(quant_scheme).__name__
+        if _sch != "AscendW8A8DynamicFusedMoEMethod":
+            raise NotImplementedError(
+                f"MoonEP supports only W8A8_DYNAMIC quantized MoE layers, got {_sch}"
+            )
     rt = MoonEPRuntime.get(moe_config)
     if not rt.inference_mode:
         return False
@@ -907,7 +1100,7 @@ def moonep_land_weights(layer: torch.nn.Module, moe_config) -> bool:
     return True
 
 
-def moonep_bind_home_weights(layer: torch.nn.Module, moe_config) -> bool:
+def moonep_bind_home_weights(layer: torch.nn.Module, moe_config, quant_scheme=None) -> bool:
     """Bind a freshly created MoE layer's weights to its MoonEP home slice.
 
     Called from ``create_weights`` before any checkpoint data is loaded: the
@@ -920,7 +1113,7 @@ def moonep_bind_home_weights(layer: torch.nn.Module, moe_config) -> bool:
     its parameters are not the per-rank ``[K, N]`` shard.
     """
     cfg = get_ascend_config().moonep
-    if not cfg.enable or int(getattr(cfg, "num_layers", 0)) <= 0:
+    if not cfg.enable or int(getattr(cfg, "num_layers", None) or 0) <= 0:
         return False
     if not moonep_available():
         raise RuntimeError(
@@ -930,6 +1123,12 @@ def moonep_bind_home_weights(layer: torch.nn.Module, moe_config) -> bool:
         )
     if moe_config is None:
         raise RuntimeError("MoonEP weight binding needs the layer's FusedMoEConfig")
+    if quant_scheme is not None:
+        _sch = type(quant_scheme).__name__
+        if _sch != "AscendW8A8DynamicFusedMoEMethod":
+            raise NotImplementedError(
+                f"MoonEP supports only W8A8_DYNAMIC quantized MoE layers, got {_sch}"
+            )
     rt = MoonEPRuntime.get(moe_config)
     if not rt.inference_mode:
         return False

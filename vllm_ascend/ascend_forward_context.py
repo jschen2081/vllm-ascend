@@ -432,7 +432,8 @@ def _moonep_selected(
     if is_draft_model:
         return False
     cfg = get_ascend_config()
-    if not cfg.moonep.enable:
+    moonep_cfg = getattr(cfg, "moonep", None)
+    if moonep_cfg is None or not moonep_cfg.enable:
         return False
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_eplb or getattr(
@@ -443,7 +444,8 @@ def _moonep_selected(
     # live in (or are bound to) the per-layer home window, so the generic
     # MC2/alltoall expert path has no usable w13/w2 parameters. Every step —
     # decode included — must go through MoonEP.
-    if int(getattr(cfg.moonep, "num_layers", 0)) > 0:
+    num_layers = getattr(moonep_cfg, "num_layers", None)
+    if num_layers is not None and int(num_layers) > 0:
         return not is_draft_model
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
         return False

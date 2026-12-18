@@ -362,10 +362,12 @@ class MoonEPConfig:
     # Inference weight layout (number of MoE layers in the model): give every
     # MoE layer its own home rows in an out-of-heap VMM window (``home_layers``),
     # drop the fp32 grad heap, and land each layer's shard into that slice once
-    # at load time — the forward then only switches the layer base address. 0
-    # disables it and falls back to the training layout (one shared in-heap
-    # home, per-layer re-upload).
-    num_layers: int = 0
+    # at load time — the forward then only switches the layer base address.
+    # ``None`` (default) auto-derives the backbone MoE layer count from the
+    # model config at startup (``AscendConfig.derive_and_validate``); an
+    # explicit ``> 0`` overrides it. 0 keeps the legacy training layout (one
+    # shared in-heap home, per-layer re-upload).
+    num_layers: int | None = None
     # Slot-ring reuse depth P for the per-layer prefetch slots (方案 A).
     # P > 0 collapses the physical pages of every layer's B prefetch slots into
     # only 2P rolling blocks (layer L maps to block L % 2P; the local VA layout
@@ -384,6 +386,14 @@ class MoonEPConfig:
     # (MoonEP-Ascend-Infer keeps the round in the status slot), so a captured
     # graph replays the correct round. Set False only to debug eagerly.
     graph: bool = True
+    # ★★ 2026-12-17 W8A8_DYNAMIC: 每层权重 dtype 表与激活数据面开关.
+    #   layer_dtypes: 与 num_layers 一一对应的层类型表, 'bf16' / 'w8a8';
+    #   None (默认) 启动时按模型 backbone 的 MoE 层号 + quant_description 自动推导.
+    #   act_int8: W8A8 层 dispatch/combine 激活数据面走 int8 (H+32B packed row).
+    #   combine_int8: W8A8 层 combine 输入先量化成 int8 走数据面 (False 回退 bf16).
+    act_int8: bool = True
+    combine_int8: bool = True
+    layer_dtypes: list[str] | None = None
 
     @model_validator(mode="after")
     def _validate_config(self):
@@ -393,11 +403,12 @@ class MoonEPConfig:
             raise ValueError(f"moonep.num_prefetch_slots must be positive, got {self.num_prefetch_slots}")
         if self.prefetch_layers < 0:
             raise ValueError(f"moonep.prefetch_layers must be >= 0, got {self.prefetch_layers}")
-        if self.prefetch_layers > 0 and self.num_layers <= 0:
-            raise ValueError("moonep.prefetch_layers requires num_layers > 0 (home window)")
-        if self.prefetch_layers > self.num_layers > 0:
-            raise ValueError(
-                f"moonep.prefetch_layers ({self.prefetch_layers}) must be <= num_layers ({self.num_layers})")
+        if self.num_layers is not None:
+            if self.prefetch_layers > 0 and self.num_layers <= 0:
+                raise ValueError("moonep.prefetch_layers requires num_layers > 0 (home window)")
+            if self.prefetch_layers > self.num_layers > 0:
+                raise ValueError(
+                    f"moonep.prefetch_layers ({self.prefetch_layers}) must be <= num_layers ({self.num_layers})")
         if self.buckets is not None:
             if not self.buckets:
                 raise ValueError("moonep.buckets must be None (auto) or a non-empty list")
@@ -409,6 +420,14 @@ class MoonEPConfig:
                 raise ValueError(f"moonep.buckets supports at most 4 entries, got {len(self.buckets)}")
         if self.dispatch_aiv <= 0 or self.combine_aiv <= 0:
             raise ValueError("moonep.dispatch_aiv/combine_aiv must be positive")
+        if self.layer_dtypes is not None:
+            if not self.layer_dtypes:
+                raise ValueError("moonep.layer_dtypes must be None or a non-empty list")
+            bad = [d for d in self.layer_dtypes if d not in ("bf16", "w8a8")]
+            if bad:
+                raise ValueError(f"moonep.layer_dtypes entries must be 'bf16' or 'w8a8', got {bad}")
+            if self.num_layers is not None and self.num_layers > 0 and len(self.layer_dtypes) != self.num_layers:
+                raise ValueError(f"moonep.layer_dtypes len {len(self.layer_dtypes)} != num_layers {self.num_layers}")
         return self
 
 
@@ -427,6 +446,147 @@ def resolve_moonep_buckets(
         return list(buckets)
     per_rank = -(-int(max_num_batched_tokens) // max(1, int(tp_size)))
     return [per_rank]
+
+
+def _moonep_quant_moe_layer_qtypes(quant_config: Any) -> dict[int, str]:
+    """Map model-layer index -> MoE expert weight quant_type from the config.
+
+    Keys look like ``model.layers.<L>.mlp.experts.<E>.<proj>.weight`` (any
+    prefix before ``layers`` is tolerated); shared-expert keys
+    (``mlp.shared_experts.*``) do not match.
+    """
+    quant_description = getattr(quant_config, "quant_description", None)
+    if not isinstance(quant_description, dict) or not quant_description:
+        return {}
+    qtypes: dict[int, str] = {}
+    for key, value in quant_description.items():
+        if not isinstance(key, str) or not key.endswith(".weight"):
+            continue
+        parts = key.split(".")
+        for i in range(len(parts) - 4):
+            if (
+                parts[i] == "layers"
+                and parts[i + 1].isdigit()
+                and parts[i + 2] == "mlp"
+                and parts[i + 3] == "experts"
+            ):
+                qtypes.setdefault(int(parts[i + 1]), value)
+                break
+    return qtypes
+
+
+def _moonep_hf_backbone_moe_layers(hf_text_config: Any) -> list[int] | None:
+    """Backbone MoE layer indices from the HF config (``None`` if unknown).
+
+    MTP/nextn layers live past ``num_hidden_layers`` and are excluded here.
+    Supports the per-layer ``mlp_layer_types`` list (GLM-5.x: "dense" vs
+    "sparse") and the DeepSeek/GLM ``first_k_dense_replace`` prefix-dense
+    convention; models without either treat every layer as MoE.
+    """
+    if hf_text_config is None:
+        return None
+    num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", None)
+    if num_hidden_layers is None:
+        return None
+    num_layers = int(num_hidden_layers)
+    mlp_layer_types = getattr(hf_text_config, "mlp_layer_types", None)
+    if mlp_layer_types:
+        return [
+            idx
+            for idx, layer_type in enumerate(list(mlp_layer_types)[:num_layers])
+            if str(layer_type).lower() != "dense"
+        ]
+    first_dense = int(getattr(hf_text_config, "first_k_dense_replace", 0) or 0)
+    return list(range(min(max(first_dense, 0), num_layers), num_layers))
+
+
+def _moonep_resolve_moe_layers(vllm_config: Any) -> list[int]:
+    """Resolve the model's backbone MoE layer indices (excludes MTP layers)."""
+    model_config = getattr(vllm_config, "model_config", None) if vllm_config is not None else None
+    is_moe = None
+    if model_config is not None:
+        try:
+            candidate = getattr(model_config, "is_moe", None)
+            if isinstance(candidate, bool):
+                is_moe = candidate
+        except Exception:  # noqa: BLE001 - partially built model config
+            is_moe = None
+    if is_moe is False:
+        return []
+
+    hf_text_config = getattr(model_config, "hf_text_config", None) if model_config is not None else None
+    h_layers = _moonep_hf_backbone_moe_layers(hf_text_config)
+    quant_config = getattr(vllm_config, "quant_config", None) if vllm_config is not None else None
+    qtypes = _moonep_quant_moe_layer_qtypes(quant_config)
+    num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", None) if hf_text_config is not None else None
+    q_layers = [idx for idx in sorted(qtypes) if num_hidden_layers is None or idx < int(num_hidden_layers)]
+
+    if h_layers is not None:
+        if q_layers and q_layers != h_layers:
+            raise ValueError(
+                "MoonEP auto-derived MoE layers disagree between the model config "
+                f"(n={len(h_layers)}, first={h_layers[:1]}, last={h_layers[-1:]}) and "
+                f"quant_description (n={len(q_layers)}, first={q_layers[:1]}, last={q_layers[-1:]}); "
+                "set additional_config.moonep.num_layers/layer_dtypes explicitly"
+            )
+        if h_layers:
+            return h_layers
+    if q_layers:
+        return q_layers
+    raise ValueError(
+        "moonep.num_layers is not set (auto) but the model's MoE layers could not be "
+        "derived from its config; set additional_config.moonep.num_layers explicitly"
+    )
+
+
+def resolve_moonep_num_layers(vllm_config: Any) -> int:
+    """Auto-derive the backbone MoE layer count for the MoonEP inference layout."""
+    layers = _moonep_resolve_moe_layers(vllm_config)
+    if not layers:
+        raise ValueError(
+            "moonep.num_layers is not set (auto) but the model has no backbone MoE layers; "
+            "set additional_config.moonep.num_layers explicitly"
+        )
+    return len(layers)
+
+
+def resolve_moonep_layer_dtypes(vllm_config: Any, num_layers: int) -> list[str]:
+    """Resolve per-MoE-layer weight dtype list ("bf16" | "w8a8").
+
+    Derived from the model's backbone MoE layer plan + ModelSlim
+    ``quant_description``: missing/FLOAT entries are bf16, W8A8_DYNAMIC is
+    w8a8, other quant types raise NotImplementedError (MoonEP supports only
+    W8A8_DYNAMIC for quantized MoE layers).
+    """
+    layers = _moonep_resolve_moe_layers(vllm_config)
+    if len(layers) != num_layers:
+        raise ValueError(
+            f"MoonEP derived {len(layers)} backbone MoE layers from the model config "
+            f"but moonep.num_layers={num_layers}; set additional_config.moonep.layer_dtypes "
+            "explicitly or fix num_layers"
+        )
+    quant_config = getattr(vllm_config, "quant_config", None) if vllm_config is not None else None
+    desc = getattr(quant_config, "quant_description", None)
+    qtypes = _moonep_quant_moe_layer_qtypes(quant_config)
+    if isinstance(desc, dict) and desc and not qtypes:
+        if any(isinstance(k, str) and "experts" in k and k.endswith(".weight") for k in desc):
+            raise ValueError(
+                "MoonEP could not parse MoE expert entries from quant_description; "
+                "set additional_config.moonep.layer_dtypes explicitly"
+            )
+    kinds: list[str] = []
+    for layer_idx in layers:
+        qtype = qtypes.get(layer_idx)
+        if qtype in (None, "FLOAT"):
+            kinds.append("bf16")
+        elif qtype == "W8A8_DYNAMIC":
+            kinds.append("w8a8")
+        else:
+            raise NotImplementedError(
+                f"MoonEP supports MoE quant_type W8A8_DYNAMIC only, got "
+                f"{qtype} at MoE layer {layer_idx} (set moonep.layer_dtypes to override)"
+            )
+    return kinds
 
 
 @config
@@ -1208,6 +1368,30 @@ class AscendConfig:
                     "MoonEP is enabled together with EPLB; both plan redundant experts "
                     "and are mutually exclusive — MoonEP will not be selected."
                 )
+            if self.moonep.num_layers is None:
+                self.moonep.num_layers = resolve_moonep_num_layers(vc)
+                logger.info(
+                    "MoonEP num_layers auto-derived: %d MoE layer(s) from the model config.",
+                    self.moonep.num_layers,
+                )
+            num_layers = int(self.moonep.num_layers)
+            if num_layers > 0:
+                if self.moonep.prefetch_layers > num_layers:
+                    raise ValueError(
+                        f"moonep.prefetch_layers ({self.moonep.prefetch_layers}) must be <= "
+                        f"num_layers ({num_layers})"
+                    )
+                if self.moonep.layer_dtypes is None:
+                    self.moonep.layer_dtypes = resolve_moonep_layer_dtypes(vc, num_layers)
+                    logger.info(
+                        "MoonEP layer_dtypes auto-derived (%d layers): %s.",
+                        num_layers,
+                        "".join("W" if d == "w8a8" else "B" for d in self.moonep.layer_dtypes),
+                    )
+                elif len(self.moonep.layer_dtypes) != num_layers:
+                    raise ValueError(
+                        f"moonep.layer_dtypes len {len(self.moonep.layer_dtypes)} != num_layers {num_layers}"
+                    )
             tp_size = int(vc.parallel_config.tensor_parallel_size)
             max_num_batched_tokens = int(vc.scheduler_config.max_num_batched_tokens)
             per_rank_cap = -(-max_num_batched_tokens // max(1, tp_size))

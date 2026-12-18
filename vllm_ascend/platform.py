@@ -1565,6 +1565,12 @@ def _apply_moonep_config_policy(vllm_config: VllmConfig, ascend_config: AscendCo
     additional_config = vllm_config.additional_config
     if isinstance(additional_config, dict) and isinstance(additional_config.get("moonep"), dict):
         additional_config["moonep"]["buckets"] = list(moonep.buckets) if moonep.buckets else None
+        # Auto-resolved layer count / per-layer dtype table and the W8A8 data-face
+        # switches must match in configs rebuilt by workers.
+        additional_config["moonep"]["num_layers"] = moonep.num_layers
+        additional_config["moonep"]["layer_dtypes"] = list(moonep.layer_dtypes) if moonep.layer_dtypes else None
+        additional_config["moonep"]["act_int8"] = bool(moonep.act_int8)
+        additional_config["moonep"]["combine_int8"] = bool(moonep.combine_int8)
 
     if not moonep.graph:
         compilation_config = vllm_config.compilation_config

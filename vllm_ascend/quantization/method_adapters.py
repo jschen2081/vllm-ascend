@@ -328,6 +328,17 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
             if any(fields in param_key for fields in per_group_param):
                 param.quant_method = FusedMoeWeightScaleSupported.GROUP.value
 
+        # ★ 2026-12-17 W8A8 MoonEP: bind the freshly created expert parameters
+        #   (int8 weight + bf16 scale) to the layer's home / scale-arena slices
+        #   before the checkpoint loader runs — the loader then writes straight
+        #   into the home window (one resident copy of the shard).
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if get_ascend_config().moonep.enable:
+            from vllm_ascend.ops.fused_moe.moonep_runtime import moonep_bind_home_weights
+
+            moonep_bind_home_weights(layer, self.moe, quant_scheme=self.quant_method)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -350,6 +361,18 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         return self.quant_method.get_eplb_weight_views(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # ★ 2026-12-17 W8A8 MoonEP: land the rank-local int8 weight + bf16
+        #   scale shard(s) into the MoonEP home/scale arena and skip the
+        #   standard transpose / NZ-cast / packed-scale processing (MoonEP's
+        #   grouped GEMM consumes the native [N,K] int8 layout with the scale
+        #   arena metadata directly).
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if get_ascend_config().moonep.enable:
+            from vllm_ascend.ops.fused_moe.moonep_runtime import moonep_land_weights
+
+            if moonep_land_weights(layer, self.moe, quant_scheme=self.quant_method):
+                return
         if hasattr(self.quant_method, "process_weights_after_loading"):
             self.quant_method.process_weights_after_loading(layer)
 
