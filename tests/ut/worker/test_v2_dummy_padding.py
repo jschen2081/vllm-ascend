@@ -189,7 +189,7 @@ def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode
         ({}, CUDAGraphMode.PIECEWISE, object(), False, None),
         ({}, CUDAGraphMode.PIECEWISE, None, True, 1),
         ({}, CUDAGraphMode.FULL_AND_PIECEWISE, None, False, None),
-        ({}, CUDAGraphMode.NONE, None, False, None),
+        ({}, CUDAGraphMode.NONE, None, False, 1),
     ],
 )
 def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, pcp, is_hybrid, expected):
@@ -210,7 +210,7 @@ def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, 
     assert buffers.dummy_num_tokens == 7
 
 
-@pytest.mark.parametrize("inner_mode,expected", [(CUDAGraphMode.PIECEWISE, 6), (CUDAGraphMode.NONE, None)])
+@pytest.mark.parametrize("inner_mode,expected", [(CUDAGraphMode.PIECEWISE, 6), (CUDAGraphMode.NONE, 6)])
 def test_nested_dummy_runs_restore_outer_query_tokens(buffers, runner, inner_mode, expected):
     buffers.dummy_num_tokens = 7
 
@@ -299,6 +299,102 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
     assert buffers.dummy_num_tokens is None
 
 
+def test_eager_dummy_pads_inputs_and_reuses_dp_sync(buffers, runner):
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.patch.worker import patch_model_runner
+
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    runner.decode_query_len = 2
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        parallel_config=SimpleNamespace(
+            pcp_shard_decode_requests=False,
+            prefill_context_parallel_size=1,
+        ),
+    )
+    manager = SimpleNamespace(
+        vllm_config=config,
+        dispatch=lambda num_reqs, num_tokens, uniform_token_count, num_active_loras=0, max_query_len=None: (
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+            )
+        ),
+    )
+
+    def other_rank_votes(votes):
+        # The other DP rank decodes one request with the same logical query width.
+        votes[0, 1] = 8
+        votes[1, 1] = CUDAGraphMode.NONE.value
+        votes[2, 1] = 2
+        votes[3, 1] = 2
+        votes[4, 1] = 0
+        votes[5, 1] = 1
+        votes[6, 1] = 0
+
+    dp_group = SimpleNamespace(cpu_all_reduce_=other_rank_votes)
+
+    def execute_dummy(num_tokens, **kwargs):
+        assert num_tokens == 2
+        assert buffers.dummy_num_tokens == 2
+        desc, sync = patch_model_runner.dispatch_cg_and_sync_dp(
+            manager, 1, num_tokens, 2, 2, 0, max_query_len=2
+        )
+        assert desc.cg_mode == CUDAGraphMode.NONE
+        assert desc.num_tokens == 8
+        assert desc.num_reqs == 1
+        assert sync is not None
+        assert sync.eager
+        assert sync.uniform_token_count == 2
+        assert int(sync.num_tokens_across_dp[0]) == 8
+
+        batch = AscendInputBatch.make_dummy(
+            desc.num_reqs or 1, desc.num_tokens, buffers, desc.max_query_len
+        )
+        assert batch.num_tokens == 2
+        assert batch.num_tokens_after_padding == 8
+        assert batch.num_scheduled_tokens.tolist() == [2]
+        actual_uniform = get_uniform_decode_token_count(
+            batch.num_reqs,
+            batch.num_tokens,
+            int(batch.num_scheduled_tokens.max()),
+            batch.decode_graph_eligible,
+        )
+        assert actual_uniform == 2
+
+        draft_desc, reused_sync = dispatch_cg_and_sync_dp(
+            None,
+            batch.num_reqs,
+            batch.num_tokens_after_padding,
+            actual_uniform,
+            dp_size=2,
+            dp_rank=0,
+            max_query_len=int(batch.num_scheduled_tokens.max()),
+            dp_sync_state=sync,
+        )
+        assert reused_sync is sync
+        assert draft_desc.cg_mode == CUDAGraphMode.NONE
+        assert draft_desc.num_tokens == 8
+        return None, None
+
+    with (
+        patch.object(GPUModelRunner, "_dummy_run", side_effect=execute_dummy),
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+        patch("vllm.v1.worker.gpu.dp_utils.get_dp_group", return_value=dp_group),
+        patch.object(patch_model_runner, "pad_num_tokens", return_value=8),
+        patch.object(
+            patch_model_runner,
+            "get_ascend_config",
+            return_value=SimpleNamespace(enable_shared_expert_dp=True),
+        ),
+    ):
+        runner._dummy_run(2, uniform_decode=True)
+    assert buffers.dummy_num_tokens is None
+
+
 def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
     slots = torch.full((1, 32), 99, dtype=torch.int64)
 
@@ -323,7 +419,12 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
 @pytest.mark.parametrize(
     "mode,is_dummy,expected_input_tokens",
-    [(CUDAGraphMode.PIECEWISE, True, 16), (CUDAGraphMode.PIECEWISE, False, 2), (CUDAGraphMode.NONE, True, 2)],
+    [
+        (CUDAGraphMode.PIECEWISE, True, 16),
+        (CUDAGraphMode.PIECEWISE, False, 2),
+        (CUDAGraphMode.NONE, True, 16),
+        (CUDAGraphMode.NONE, False, 2),
+    ],
 )
 def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     buffers, mode, is_dummy, expected_input_tokens, state_type

@@ -1350,10 +1350,11 @@ class NPUModelRunner(GPUModelRunner):
         # preserves logical query lengths separately from graph padding.
         dummy_query_tokens: int | None = None
         if (
-            # FULL modes can also pad requests; only change token-only PIECEWISE padding.
-            self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+            # FULL modes can also pad requests; only change token-only padding
+            # from PIECEWISE graphs and eager TP alignment.
+            self.compilation_config.cudagraph_mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE)
             # PCP prepares and partitions its own dummy input layout.
-            and self.pcp_manager is None
+            and getattr(self, "pcp_manager", None) is None
         ):
             # Match the logical token count in the upstream dummy scheduler.
             dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
@@ -1393,7 +1394,7 @@ class NPUModelRunner(GPUModelRunner):
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
-            # Preserve scheduled query tokens before PIECEWISE graph padding.
+            # Preserve scheduled query tokens before graph or TP padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
