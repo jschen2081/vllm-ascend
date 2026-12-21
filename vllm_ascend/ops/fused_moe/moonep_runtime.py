@@ -1011,7 +1011,8 @@ class MoonEPRuntime:
             if self.inference_mode and len(self._layers) >= self.num_layers:
                 raise RuntimeError(
                     f"MoonEP received more MoE layers ({len(self._layers) + 1}) than "
-                    f"moonep.num_layers={self.num_layers}; raise num_layers or set it "
+                    f"moonep.num_layers={self.num_layers} (backbone + MTP draft layers "
+                    "when --speculative-config enables MTP); raise num_layers or set it "
                     "to 0 for the per-layer re-upload layout."
                 )
             state = MoonEPLayerState(self, self.capacity, len(self._layers))

@@ -427,10 +427,10 @@ def _moonep_selected(
     EPLB is rejected here as a second line of defense — both mechanisms plan
     redundant experts and must not be stacked. The inference layout
     (``moonep.num_layers > 0``) takes every step because it owns the expert
-    parameters; the training layout keeps competing above MC2 capacity.
+    parameters; that includes MTP draft MoE layers, which are bound into the
+    same per-layer home window after the backbone when ``--speculative-config``
+    enables MTP. The training layout keeps competing above MC2 capacity.
     """
-    if is_draft_model:
-        return False
     cfg = get_ascend_config()
     moonep_cfg = getattr(cfg, "moonep", None)
     if moonep_cfg is None or not moonep_cfg.enable:
@@ -443,10 +443,16 @@ def _moonep_selected(
     # The inference layout (moonep.num_layers > 0) owns the expert weights: they
     # live in (or are bound to) the per-layer home window, so the generic
     # MC2/alltoall expert path has no usable w13/w2 parameters. Every step —
-    # decode included — must go through MoonEP.
+    # decode included, and MTP draft layers too — must go through MoonEP.
     num_layers = getattr(moonep_cfg, "num_layers", None)
-    if num_layers is not None and int(num_layers) > 0:
-        return not is_draft_model
+    inference_layout = num_layers is not None and int(num_layers) > 0
+    if is_draft_model:
+        # MTP draft MoE layers are landed into MoonEP's home window when MTP is
+        # enabled (see resolve_moonep_num_layers); the training layout does not
+        # own draft layers, so keep them on the regular path.
+        return inference_layout
+    if inference_layout:
+        return True
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
         return False
     return True

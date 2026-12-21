@@ -478,10 +478,12 @@ def _moonep_quant_moe_layer_qtypes(quant_config: Any) -> dict[int, str]:
 def _moonep_hf_backbone_moe_layers(hf_text_config: Any) -> list[int] | None:
     """Backbone MoE layer indices from the HF config (``None`` if unknown).
 
-    MTP/nextn layers live past ``num_hidden_layers`` and are excluded here.
-    Supports the per-layer ``mlp_layer_types`` list (GLM-5.x: "dense" vs
-    "sparse") and the DeepSeek/GLM ``first_k_dense_replace`` prefix-dense
-    convention; models without either treat every layer as MoE.
+    MTP/nextn layers live past ``num_hidden_layers`` and are excluded here;
+    :func:`_moonep_hf_speculative_mtp_moe_layers` adds them back when
+    ``--speculative-config`` enables MTP. Supports the per-layer
+    ``mlp_layer_types`` list (GLM-5.x: "dense" vs "sparse") and the
+    DeepSeek/GLM ``first_k_dense_replace`` prefix-dense convention; models
+    without either treat every layer as MoE.
     """
     if hf_text_config is None:
         return None
@@ -500,8 +502,71 @@ def _moonep_hf_backbone_moe_layers(hf_text_config: Any) -> list[int] | None:
     return list(range(min(max(first_dense, 0), num_layers), num_layers))
 
 
+def _moonep_hf_layer_is_moe(hf_text_config: Any, layer_idx: int) -> bool:
+    """Whether ``layer_idx`` (possibly past the backbone) is a MoE layer."""
+    mlp_layer_types = getattr(hf_text_config, "mlp_layer_types", None)
+    if mlp_layer_types:
+        types = list(mlp_layer_types)
+        if layer_idx < len(types):
+            return str(types[layer_idx]).lower() != "dense"
+        # MTP/nextn layers sit past the backbone list and default to sparse.
+        return True
+    first_dense = int(getattr(hf_text_config, "first_k_dense_replace", 0) or 0)
+    moe_freq = int(getattr(hf_text_config, "moe_layer_freq", 1) or 1)
+    if layer_idx < max(first_dense, 0):
+        return False
+    return moe_freq <= 1 or layer_idx % moe_freq == 0
+
+
+def _moonep_hf_speculative_mtp_moe_layers(
+    hf_text_config: Any, speculative_config: Any
+) -> list[int]:
+    """MTP draft MoE layer indices enabled by ``--speculative-config``.
+
+    The MTP drafter materializes ``num_nextn_predict_layers`` decoder layers
+    at indices ``[num_hidden_layers, num_hidden_layers + n)``
+    (``DeepSeekMTP``/``Glm5NextMTP``: ``mtp_start_layer_idx =
+    num_hidden_layers``). When speculative decoding is off (or uses a
+    non-MTP method) there are no draft MoE layers and this returns ``[]``.
+    """
+    if speculative_config is None or hf_text_config is None:
+        return []
+    method = getattr(speculative_config, "method", None)
+    # SpeculativeConfig normalizes all MTP aliases (e.g. deepseek_mtp) to "mtp".
+    if method not in ("mtp", "deepseek_mtp"):
+        return []
+    num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", None)
+    if not isinstance(num_hidden_layers, int):
+        return []
+    num_mtp_layers = getattr(hf_text_config, "num_nextn_predict_layers", None)
+    if num_mtp_layers is None:
+        draft_model_config = getattr(speculative_config, "draft_model_config", None)
+        draft_hf_config = getattr(draft_model_config, "hf_config", None)
+        num_mtp_layers = getattr(draft_hf_config, "num_nextn_predict_layers", None)
+        if num_mtp_layers is None:
+            num_mtp_layers = getattr(draft_hf_config, "n_predict", None)
+    if num_mtp_layers is None:
+        return []
+    try:
+        count = int(num_mtp_layers)
+    except (TypeError, ValueError):
+        return []
+    if count <= 0:
+        return []
+    return [
+        idx
+        for idx in range(num_hidden_layers, num_hidden_layers + count)
+        if _moonep_hf_layer_is_moe(hf_text_config, idx)
+    ]
+
+
 def _moonep_resolve_moe_layers(vllm_config: Any) -> list[int]:
-    """Resolve the model's backbone MoE layer indices (excludes MTP layers)."""
+    """Resolve the model's MoE layer indices in drafter construction order.
+
+    Backbone layers come first; when ``--speculative-config`` enables MTP, the
+    drafter's MTP draft MoE layers (built after the target model) are appended
+    so the inference home window covers them as well.
+    """
     model_config = getattr(vllm_config, "model_config", None) if vllm_config is not None else None
     is_moe = None
     if model_config is not None:
@@ -515,11 +580,30 @@ def _moonep_resolve_moe_layers(vllm_config: Any) -> list[int]:
         return []
 
     hf_text_config = getattr(model_config, "hf_text_config", None) if model_config is not None else None
-    h_layers = _moonep_hf_backbone_moe_layers(hf_text_config)
+    speculative_config = (
+        getattr(vllm_config, "speculative_config", None) if vllm_config is not None else None
+    )
+    mtp_layers = _moonep_hf_speculative_mtp_moe_layers(hf_text_config, speculative_config)
+    backbone_layers = _moonep_hf_backbone_moe_layers(hf_text_config)
+    h_layers = None
+    if backbone_layers is not None:
+        h_layers = list(backbone_layers)
+        for idx in mtp_layers:
+            if idx not in h_layers:
+                h_layers.append(idx)
+        h_layers.sort()
     quant_config = getattr(vllm_config, "quant_config", None) if vllm_config is not None else None
     qtypes = _moonep_quant_moe_layer_qtypes(quant_config)
     num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", None) if hf_text_config is not None else None
-    q_layers = [idx for idx in sorted(qtypes) if num_hidden_layers is None or idx < int(num_hidden_layers)]
+    if num_hidden_layers is None:
+        q_layers = sorted(qtypes)
+    else:
+        mtp_layer_set = set(mtp_layers)
+        q_layers = [
+            idx
+            for idx in sorted(qtypes)
+            if idx < int(num_hidden_layers) or idx in mtp_layer_set
+        ]
 
     if h_layers is not None:
         if q_layers and q_layers != h_layers:
@@ -540,7 +624,7 @@ def _moonep_resolve_moe_layers(vllm_config: Any) -> list[int]:
 
 
 def resolve_moonep_num_layers(vllm_config: Any) -> int:
-    """Auto-derive the backbone MoE layer count for the MoonEP inference layout."""
+    """Auto-derive the MoE layer count (backbone + enabled MTP draft layers)."""
     layers = _moonep_resolve_moe_layers(vllm_config)
     if not layers:
         raise ValueError(
@@ -553,15 +637,15 @@ def resolve_moonep_num_layers(vllm_config: Any) -> int:
 def resolve_moonep_layer_dtypes(vllm_config: Any, num_layers: int) -> list[str]:
     """Resolve per-MoE-layer weight dtype list ("bf16" | "w8a8").
 
-    Derived from the model's backbone MoE layer plan + ModelSlim
-    ``quant_description``: missing/FLOAT entries are bf16, W8A8_DYNAMIC is
-    w8a8, other quant types raise NotImplementedError (MoonEP supports only
-    W8A8_DYNAMIC for quantized MoE layers).
+    Derived from the model's MoE layer plan (backbone + enabled MTP draft
+    layers) + ModelSlim ``quant_description``: missing/FLOAT entries are bf16,
+    W8A8_DYNAMIC is w8a8, other quant types raise NotImplementedError (MoonEP
+    supports only W8A8_DYNAMIC for quantized MoE layers).
     """
     layers = _moonep_resolve_moe_layers(vllm_config)
     if len(layers) != num_layers:
         raise ValueError(
-            f"MoonEP derived {len(layers)} backbone MoE layers from the model config "
+            f"MoonEP derived {len(layers)} MoE layers (backbone + MTP draft) from the model config "
             f"but moonep.num_layers={num_layers}; set additional_config.moonep.layer_dtypes "
             "explicitly or fix num_layers"
         )
