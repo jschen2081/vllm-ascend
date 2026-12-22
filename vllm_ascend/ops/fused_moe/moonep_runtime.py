@@ -858,12 +858,15 @@ class MoonEPRuntime:
             self.layer_dtypes = ["bf16"] * self.num_layers
 
         # ── cross-layer scratch (inference only) ───────────────────────
-        # MoE layers run one after another, so a single block per shape/dtype
-        # serves everyone. Pooling matters because the allocator runs with
+        # MoE layers run one after another, so a single capacity-sized block per
+        # (trailing shape, dtype) serves everyone; callers slice it to the
+        # running row count. Pooling matters because the allocator runs with
         # ``expandable_segments:True`` (vllm-ascend default): a per-layer fresh
         # allocation empties its segment on release and the next layer maps it
         # again (aclrtMallocPhysical/FreePhysical + UnmapMem), ~2.3 s per 64K
-        # prefill step. Reusing the block keeps the segment non-empty.
+        # prefill step. Reusing the block keeps the segment non-empty, while
+        # allocating at full capacity prevents the cache from growing with every
+        # distinct batch token count (which previously accumulated until OOM).
         # ``MOONEP_SCRATCH_POOL=0`` disables it for A/B runs.
         self._scratch_on = self.inference_mode and os.environ.get(
             "MOONEP_SCRATCH_POOL", "1") == "1"
@@ -937,19 +940,31 @@ class MoonEPRuntime:
         )
         self._rs_acc.zero_()
 
-    def scratch(self, shape, dtype) -> torch.Tensor | None:
-        """Reusable activation block shared by all MoE layers (or ``None``).
+    def scratch(self, shape, dtype, capacity_rows: int | None = None) -> torch.Tensor | None:
+        """Reusable capacity-sized activation block sliced to ``shape[0]`` rows.
 
-        ``None`` means pooling is disabled and the caller must allocate.
+        One backing tensor is allocated per ``(trailing shape, dtype,
+        capacity_rows)`` at full capacity and reused across MoE layers; the
+        returned view is contiguous and has exactly ``shape``. ``capacity_rows``
+        defaults to the MoE slot capacity ``capacity * K``. ``None`` means
+        pooling is disabled and the caller must allocate.
         """
         if not self._scratch_on:
             return None
-        key = (tuple(shape), dtype)
+        rows = int(shape[0])
+        tail = tuple(shape[1:])
+        cap = self.capacity * self.K if capacity_rows is None else int(capacity_rows)
+        if rows > cap:
+            raise ValueError(
+                f"MoonEP scratch rows {rows} exceed capacity rows {cap} "
+                f"(shape={tuple(shape)}, dtype={dtype})"
+            )
+        key = (tail, dtype, cap)
         t = self._scratch.get(key)
         if t is None:
-            t = torch.empty(shape, dtype=dtype, device=f"npu:{torch.npu.current_device()}")
+            t = torch.empty((cap, *tail), dtype=dtype, device=f"npu:{torch.npu.current_device()}")
             self._scratch[key] = t
-        return t
+        return t[:rows]
 
     def shared_buffer(self):
         """The process-wide Buffer, created on first touch."""
@@ -1052,10 +1067,10 @@ class MoonEPRuntime:
             )
         if num_tokens == size:
             return x
-        # Reuse one block per shape instead of allocating a fresh padded copy:
-        # the pad rows must be re-zeroed every call, but the block itself never
-        # leaves the allocator segment (see ``MoonEPRuntime.scratch``).
-        buf = self.scratch((size, *x.shape[1:]), x.dtype)
+        # Reuse one capacity-sized block instead of allocating a fresh padded
+        # copy: the pad rows must be re-zeroed every call, but the block itself
+        # never leaves the allocator segment (see ``MoonEPRuntime.scratch``).
+        buf = self.scratch((size, *x.shape[1:]), x.dtype, capacity_rows=self.capacity)
         if buf is None:
             pad = x.new_zeros((size - num_tokens, *x.shape[1:]))
             return torch.cat([x, pad], dim=0)

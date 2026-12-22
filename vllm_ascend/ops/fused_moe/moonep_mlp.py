@@ -62,7 +62,7 @@ def _grouped_gemm(
         ops: the ``moonep_ops`` module.
         out: optional ``[NvS, N]`` preallocated destination. The single-list
             ``npu_gmm_moep`` variant writes straight into it (ACLNN zero-copy),
-            which lets the inference path reuse one scratch block per shape.
+            which lets the inference path reuse one capacity-sized scratch block.
     """
     if out is None:
         return ops.npu_gmm(x, w, None, group_list, 0, 1)
